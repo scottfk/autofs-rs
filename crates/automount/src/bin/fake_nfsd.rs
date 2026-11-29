@@ -17,6 +17,16 @@
 //! `YP_NOKEY` for what isn't there. `ypbind=` adds a ypbind (TCP, on 835)
 //! that binds each domain to its server (`YPBINDPROC_DOMAIN`, versions
 //! `ypbindvers`, default 2 and 3); other domains get `YPBIND_FAIL_VAL`.
+//!
+//! `raw=PROG.PROC=SPEC` (any number of them) overrides the answer to `PROC`
+//! of `PROG` on the line's protocol (a number, or `pmap`, `nfs`, `mount`, `yp`, `ypbind`),
+//! and `raw=PROG.VERS.PROC=SPEC` only that of version `VERS` (the first that
+//! matches is used): `drop`
+//! sends nothing, `close` closes the TCP connection, `FILE` (relative to
+//! `$FAKE_NFSD_DIR`) sends the file as the whole reply message (each
+//! `XIDX` in it becomes the call's xid; on TCP in one record), and
+//! `stream:FILE` writes the file to a TCP connection as it is (record marks
+//! and all; UDP gets it as one datagram).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -44,6 +54,52 @@ struct Svc {
     ypserv: Option<std::path::PathBuf>,
     ypbind: Vec<(String, String)>,
     ypbindvers: Vec<u32>,
+    /// (protocol, program, version (any for `None`), procedure, answer).
+    raw: Vec<(u32, u32, Option<u32>, u32, Raw)>,
+}
+
+/// An overriding answer (`raw=`).
+#[derive(Debug, Clone)]
+enum Raw {
+    Drop,
+    Close,
+    Msg(Vec<u8>),
+    Stream(Vec<u8>),
+}
+
+/// What to do with a call.
+enum Reply {
+    None,
+    Close,
+    Msg(Vec<u8>),
+    Stream(Vec<u8>),
+}
+
+fn prog_number(name: &str) -> u32 {
+    match name {
+        "pmap" => PMAP_PROG,
+        "nfs" => NFS_PROG,
+        "mount" => MOUNT_PROG,
+        "yp" => YP_PROG,
+        "ypbind" => YPBIND_PROG,
+        n => n.parse().expect("program"),
+    }
+}
+
+/// Each `XIDX` in `b` replaced by `xid`.
+fn with_xid(b: &[u8], xid: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"XIDX") {
+            out.extend_from_slice(&xid.to_be_bytes());
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn parse(conf: &str) -> HashMap<IpAddr, Svc> {
@@ -72,6 +128,24 @@ fn parse(conf: &str) -> HashMap<IpAddr, Svc> {
                     let (d, srv) = e.split_once('@').expect("DOMAIN@SERVER");
                     s.ypbind.push((d.to_string(), srv.to_string()));
                 }
+            } else if let Some(r) = o.strip_prefix("raw=") {
+                let (pp, spec) = r.split_once('=').expect("raw=PROG[.VERS].PROC=SPEC");
+                let (prog, rest) = pp.split_once('.').expect("PROG.PROC");
+                let (vers, proc_) = match rest.split_once('.') {
+                    Some((v, p)) => (Some(v.parse().expect("version")), p),
+                    None => (None, rest),
+                };
+                let base = std::env::var("FAKE_NFSD_DIR").unwrap_or_else(|_| ".".into());
+                let file = |f: &str| std::fs::read(std::path::Path::new(&base).join(f)).expect("raw file");
+                let raw = match spec {
+                    "drop" => Raw::Drop,
+                    "close" => Raw::Close,
+                    _ => match spec.strip_prefix("stream:") {
+                        Some(f) => Raw::Stream(file(f)),
+                        None => Raw::Msg(file(spec)),
+                    },
+                };
+                s.raw.push((proto, prog_number(prog), vers, proc_.parse().expect("procedure"), raw));
             } else if let Some(v) = o.strip_prefix("ypbindvers=") {
                 s.ypbindvers = v.split(',').map(|v| v.parse().unwrap()).collect();
             } else if let Some(e) = o.strip_prefix("exports=") {
@@ -137,6 +211,27 @@ fn reply(xid: u32, stat: u32) -> Vec<u8> {
         put(&mut r, v);
     }
     r
+}
+
+/// The answer to a call on `port` of `addr`, for `proto`, with `raw=`.
+fn respond(svc: &Svc, addr: IpAddr, port: u16, proto: u32, b: &[u8]) -> Reply {
+    if let Some(c) = decode(b)
+        && let Some((.., raw)) = svc
+            .raw
+            .iter()
+            .find(|(t, p, v, q, _)| *t == proto && *p == c.prog && v.is_none_or(|v| v == c.vers) && *q == c.proc_)
+    {
+        return match raw {
+            Raw::Drop => Reply::None,
+            Raw::Close => Reply::Close,
+            Raw::Msg(m) => Reply::Msg(with_xid(m, c.xid)),
+            Raw::Stream(m) => Reply::Stream(with_xid(m, c.xid)),
+        };
+    }
+    match answer(svc, addr, port, proto, b) {
+        Some(r) => Reply::Msg(r),
+        None => Reply::None,
+    }
 }
 
 /// The answer to a call on `port` of `addr`, for `proto`.
@@ -350,8 +445,11 @@ fn serve_udp(sock: UdpSocket, svc: Arc<Svc>, addr: IpAddr, port: u16) {
     let mut buf = vec![0u8; 65536];
     loop {
         let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-        if let Some(r) = answer(&svc, addr, port, 17, &buf[..n]) {
-            let _ = sock.send_to(&r, from);
+        match respond(&svc, addr, port, 17, &buf[..n]) {
+            Reply::Msg(r) | Reply::Stream(r) => {
+                let _ = sock.send_to(&r, from);
+            }
+            Reply::None | Reply::Close => {}
         }
     }
 }
@@ -374,12 +472,18 @@ fn serve_tcp_conn(mut s: TcpStream, svc: Arc<Svc>, addr: IpAddr, port: u16) {
                 break;
             }
         }
-        if let Some(r) = answer(&svc, addr, port, 6, &rec) {
-            let mut out = ((r.len() as u32) | 0x8000_0000).to_be_bytes().to_vec();
-            out.extend_from_slice(&r);
-            if s.write_all(&out).is_err() {
-                return;
+        let out = match respond(&svc, addr, port, 6, &rec) {
+            Reply::Msg(r) => {
+                let mut out = ((r.len() as u32) | 0x8000_0000).to_be_bytes().to_vec();
+                out.extend_from_slice(&r);
+                out
             }
+            Reply::Stream(r) => r,
+            Reply::None => continue,
+            Reply::Close => return,
+        };
+        if s.write_all(&out).is_err() {
+            return;
         }
     }
 }

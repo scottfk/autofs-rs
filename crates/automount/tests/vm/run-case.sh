@@ -4,6 +4,8 @@
 # 20261127 - Add restartd: kill the daemon with SIGKILL and start it again over its mounts - Claude - scottfk
 # 20261127 - A case with a net file gets a network namespace and fake NFS servers (net-setup.sh) - Claude - scottfk
 # 20261127 - UTS namespace with the case's NIS domain (domain file); var/ laid over /var - Claude - scottfk
+# 20261128 - Watchdog: steps past the case's limit (limit file, default 900s) are noted and their processes killed - Claude - scottfk
+# 20261129 - Fork the watchdog twice so a bare wait in the steps does not wait on it - Claude - scottfk
 #
 # run-case.sh - run one daemon case on the root test VM (see tests/common/vm.rs)
 #
@@ -93,7 +95,37 @@ restartd() { kill -KILL $PID; wait $PID 2>/dev/null; note "restarted"; set --; [
 stopd() { kill -TERM $PID 2>/dev/null || true; n=0; while kill -0 $PID 2>/dev/null; do n=$((n+1)); [ $n -gt 300 ] && { note "daemon did not stop"; kill -KILL $PID; break; }; sleep 0.1; done; }
 : > "$C/out/steps"
 set +e
+# The watchdog: past the limit, note it and kill every other process in this
+# mount namespace until none is left, so whatever the steps wait on ends and
+# the run finishes (and cleans up) on its own. It is forked twice, so it is no
+# child of this shell and a bare wait in the steps never waits on it. It writes
+# its own pid and the pid of its sleep to $C/wd. The host fails the case on the note.
+LIMIT=900
+[ -f "$C/limit" ] && LIMIT=$(cat "$C/limit")
+ME=$$
+rm -f "$C/wd"
+( (
+	read -r WDP _ < /proc/self/stat
+	sleep "$LIMIT" &
+	S=$!
+	echo "$WDP $S" > "$C/wd.new" && mv "$C/wd.new" "$C/wd"
+	wait $S
+	note "case timed out after ${LIMIT}s"
+	ns=$(readlink /proc/self/ns/mnt)
+	k=1
+	while [ $k = 1 ]; do
+		k=0
+		for d in /proc/[0-9]*; do
+			p=${d#/proc/}
+			{ [ "$p" = "$ME" ] || [ "$p" = "$WDP" ]; } && continue
+			[ "$(readlink "$d/ns/mnt" 2>/dev/null)" = "$ns" ] && kill -KILL "$p" 2>/dev/null && k=1
+		done
+		[ $k = 1 ] && sleep 1
+	done
+) & )
+n=0; while [ ! -f "$C/wd" ] && [ $n -lt 100 ]; do n=$((n+1)); sleep 0.05; done
 [ -f "$C/steps" ] && . "$C/steps"
+[ -f "$C/wd" ] && { read -r a b < "$C/wd"; kill -KILL $a $b 2>/dev/null; rm -f "$C/wd"; }
 stopd
 wait $PID
 echo "exit $?" > "$C/out/status"

@@ -47,9 +47,13 @@ fn ssh_args() -> Vec<String> {
     }
 }
 
-/// `ssh VM cmd`, with `input` on its stdin; its stdout.
-fn ssh(cmd: &str, input: &[u8]) -> Vec<u8> {
-    let mut child = Command::new("ssh")
+/// `ssh VM cmd`, with `input` on its stdin; its stdout. Killed after `secs`.
+fn ssh(cmd: &str, input: &[u8], secs: u32) -> Vec<u8> {
+    let mut child = Command::new("timeout")
+        .arg("-s")
+        .arg("KILL")
+        .arg(secs.to_string())
+        .arg("ssh")
         .args(ssh_args())
         .arg(cmd)
         .stdin(Stdio::piped())
@@ -62,7 +66,7 @@ fn ssh(cmd: &str, input: &[u8]) -> Vec<u8> {
         stdin.write_all(input).unwrap();
     }
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "ssh {cmd}: {:?}", out.status);
+    assert!(out.status.success(), "ssh {cmd}: {:?} (killed after {secs}s if by SIGKILL)", out.status);
     out.stdout
 }
 
@@ -88,14 +92,14 @@ fn push() {
         let mut members: Vec<&str> = vec!["daemon/automount", "lib/libautofs.so"];
         members.extend(modules.iter().map(|s| s.as_str()));
         let c = tar_of(&refdir, &members);
-        ssh(&format!("rm -rf {VM_DIR}/c && mkdir -p {VM_DIR}/c {VM_DIR}/r {VM_DIR}/cases && tar -C {VM_DIR}/c -xf -"), &c);
+        ssh(&format!("rm -rf {VM_DIR}/c && mkdir -p {VM_DIR}/c {VM_DIR}/r {VM_DIR}/cases && tar -C {VM_DIR}/c -xf -"), &c, 600);
         let r = std::fs::read(env!("CARGO_BIN_EXE_automount")).unwrap();
-        ssh(&format!("cat > {VM_DIR}/r/automount.new && chmod 755 {VM_DIR}/r/automount.new && mv {VM_DIR}/r/automount.new {VM_DIR}/r/automount"), &r);
+        ssh(&format!("cat > {VM_DIR}/r/automount.new && chmod 755 {VM_DIR}/r/automount.new && mv {VM_DIR}/r/automount.new {VM_DIR}/r/automount"), &r, 600);
         let f = std::fs::read(env!("CARGO_BIN_EXE_fake-nfsd")).unwrap();
-        ssh(&format!("cat > {VM_DIR}/r/fake-nfsd.new && chmod 755 {VM_DIR}/r/fake-nfsd.new && mv {VM_DIR}/r/fake-nfsd.new {VM_DIR}/r/fake-nfsd"), &f);
+        ssh(&format!("cat > {VM_DIR}/r/fake-nfsd.new && chmod 755 {VM_DIR}/r/fake-nfsd.new && mv {VM_DIR}/r/fake-nfsd.new {VM_DIR}/r/fake-nfsd"), &f, 600);
         for name in ["run-case.sh", "net-setup.sh"] {
             let script = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vm").join(name)).unwrap();
-            ssh(&format!("cat > {VM_DIR}/{name} && chmod 755 {VM_DIR}/{name}"), &script);
+            ssh(&format!("cat > {VM_DIR}/{name} && chmod 755 {VM_DIR}/{name}"), &script, 600);
         }
     });
 }
@@ -124,6 +128,13 @@ pub struct VmCase {
     /// Files in the case directory (path relative to it, contents): ypserv
     /// maps (`yp/DOMAIN/MAP`), `var/` (laid over `/var`) and `domain`.
     pub files: Vec<(String, Vec<u8>)>,
+    /// Seconds the steps may take before the runner's watchdog kills what
+    /// they wait on and the case fails (run-case.sh).
+    pub limit: u32,
+    /// Compare only the outcome (status, notes and snapshots, what's left at
+    /// the end), not the log or the commands: for races whose course varies
+    /// from run to run in C itself.
+    pub outcome_only: bool,
 }
 
 impl VmCase {
@@ -145,6 +156,8 @@ impl VmCase {
             unordered_log: false,
             net: String::new(),
             files: Vec::new(),
+            limit: 900,
+            outcome_only: false,
         }
     }
 
@@ -203,6 +216,18 @@ impl VmCase {
 
     pub fn steps(mut self, s: &str) -> VmCase {
         self.steps = s.into();
+        self
+    }
+
+    /// Compare the outcome only (see [`VmCase::outcome_only`](#structfield.outcome_only)).
+    pub fn outcome_only(mut self, on: bool) -> VmCase {
+        self.outcome_only = on;
+        self
+    }
+
+    /// The steps' time limit, for cases longer than the default 900 seconds.
+    pub fn limit(mut self, secs: u32) -> VmCase {
+        self.limit = secs;
         self
     }
 }
@@ -355,6 +380,7 @@ pub fn run_vm(case: &VmCase, imp: &str) -> VmOutcome {
     std::fs::write(dir.join("case/args"), case.args.iter().map(|a| format!("{a}\n")).collect::<String>()).unwrap();
     std::fs::write(dir.join("case/steps"), &case.steps).unwrap();
     std::fs::write(dir.join("case/pre"), &case.pre).unwrap();
+    std::fs::write(dir.join("case/limit"), case.limit.to_string()).unwrap();
     if !case.net.is_empty() {
         std::fs::write(dir.join("case/net"), &case.net).unwrap();
     }
@@ -366,11 +392,14 @@ pub fn run_vm(case: &VmCase, imp: &str) -> VmOutcome {
     let input = tar_of(&dir.join("case"), &["."]);
     // Both runs use the same directory, so paths in the outputs match.
     let rdir = format!("{VM_DIR}/cases/{}", case.name);
+    // The runner's watchdog ends the steps at the limit; this is the backstop
+    // for a runner that hangs anyway (its setup, or the teardown after).
     let out = ssh(
         &format!(
             "rm -rf {rdir} && mkdir -p {rdir} && tar -m -C {rdir} -xf - && {VM_DIR}/run-case.sh {imp} {rdir} > {rdir}.runlog 2>&1; tar -C {rdir}/out -cf - ."
         ),
         &input,
+        case.limit + 120,
     );
     std::fs::create_dir_all(dir.join("out")).unwrap();
     let mut t =
@@ -380,6 +409,14 @@ pub fn run_vm(case: &VmCase, imp: &str) -> VmOutcome {
     let read =
         |f: &str| String::from_utf8_lossy(&std::fs::read(dir.join("out").join(f)).unwrap_or_default()).into_owned();
     assert!(dir.join("out/status").exists(), "{}/{imp}: the case didn't run (no out/status)", case.name);
+    let steps = read("steps");
+    assert!(
+        !steps.contains("case timed out after"),
+        "{}/{imp}: the steps ran past the case's {}s limit; see {}/out/steps",
+        case.name,
+        case.limit,
+        dir.display()
+    );
     let mut names = Vec::new();
     let mut n = |s: String| normalize(&s, &mut names);
     VmOutcome {
@@ -414,12 +451,13 @@ pub fn check_vm(case: VmCase) -> VmOutcome {
                     if !mask {
                         return l.to_string();
                     }
-                    // Tokens are numbered in the order of a race.
+                    // Tokens and requesting pids are numbered in the order
+                    // of a race.
                     let mut out = String::new();
                     let mut chars = l.chars().peekable();
                     while let Some(ch) = chars.next() {
                         out.push(ch);
-                        if out.ends_with("token T") || out.ends_with("token = T") {
+                        if out.ends_with("token T") || out.ends_with("token = T") || out.ends_with("pid P") {
                             while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
                                 chars.next();
                             }
@@ -444,23 +482,21 @@ pub fn check_vm(case: VmCase) -> VmOutcome {
         let split = |log: &str| -> String {
             let mut out = Vec::new();
             for line in log.lines() {
-                let mut rest = line.to_string();
-                'again: loop {
-                    for st in &starts {
-                        if rest.is_empty() {
+                // Split at the earliest start (after the first character),
+                // again and again: three messages can run together.
+                let mut rest = line;
+                while !rest.is_empty() {
+                    let from = rest.chars().next().map_or(0, char::len_utf8);
+                    match starts.iter().filter_map(|st| rest[from..].find(st.as_str())).min() {
+                        Some(p) => {
+                            out.push(rest[..from + p].to_string());
+                            rest = &rest[from + p..];
+                        }
+                        None => {
+                            out.push(rest.to_string());
                             break;
                         }
-                        if let Some(p) = rest[1..].find(st.as_str()) {
-                            let p = p + 1;
-                            out.push(rest[..p].to_string());
-                            rest = rest[p..].to_string();
-                            continue 'again;
-                        }
                     }
-                    break;
-                }
-                if !rest.is_empty() {
-                    out.push(rest);
                 }
             }
             out.join("\n")
@@ -468,6 +504,12 @@ pub fn check_vm(case: VmCase) -> VmOutcome {
         for o in [&mut c, &mut r] {
             o.log = sorted(&split(&o.log), true);
             o.cmds = sorted(&o.cmds, false);
+        }
+    }
+    if case.outcome_only {
+        for o in [&mut c, &mut r] {
+            o.log.clear();
+            o.cmds.clear();
         }
     }
     if std::env::var_os("AUTOFS_DIFF_SHOW").is_some() {
