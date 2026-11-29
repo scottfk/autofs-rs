@@ -6,6 +6,7 @@
 # 20261127 - UTS namespace with the case's NIS domain (domain file); var/ laid over /var - Claude - scottfk
 # 20261128 - Watchdog: steps past the case's limit (limit file, default 900s) are noted and their processes killed - Claude - scottfk
 # 20261129 - Fork the watchdog twice so a bare wait in the steps does not wait on it - Claude - scottfk
+# 20261129 - Clear /usr/lib64/autofs before the reference modules go in (an installed package has them) - Claude - scottfk
 #
 # run-case.sh - run one daemon case on the root test VM (see tests/common/vm.rs)
 #
@@ -48,6 +49,8 @@ mkdir -p /etc/autofs
 # The host clock may be ahead, and maps newer than the map read look changed.
 [ -d "$C/etc" ] && (cd "$C/etc" && find . -type f) | while read -r f; do touch -d "1 hour ago" "/etc/$f"; done
 if [ "$IMPL" = c ]; then
+	# The reference modules only, even where an autofs package is installed.
+	rm -rf /usr/lib64/autofs
 	mkdir -p /usr/lib64/autofs
 	cp "$B"/c/modules/*.so /usr/lib64/autofs/
 	cp "$B/c/lib/libautofs.so" /usr/lib64/
