@@ -833,6 +833,9 @@ fn update_negative_cache(ap: &Arc<AutofsPoint>, source: Option<&Arc<MapSource>>,
 pub fn lookup_nss_mount(ap: &Arc<AutofsPoint>, source: Option<&Arc<MapSource>>, name: &[u8]) -> bool {
     let logopt = ap.logopt();
     let entry = ap.entry();
+    // Held for the whole lookup: a shutdown (handle_mounts_exit()) or a map
+    // re-read takes the write lock, so it waits for lookups in flight.
+    entry.source_readlock();
     fn tail_in(list: &[Arc<MapSource>], s: &Arc<MapSource>) -> Option<Vec<Arc<MapSource>>> {
         if let Some(i) = list.iter().position(|m| Arc::ptr_eq(m, s)) {
             return Some(list[i..].to_vec());
@@ -906,6 +909,7 @@ pub fn lookup_nss_mount(ap: &Arc<AutofsPoint>, source: Option<&Arc<MapSource>>, 
     if result == NSS_STATUS_NOTFOUND || result == NSS_STATUS_UNAVAIL {
         update_negative_cache(ap, source, name);
     }
+    entry.source_unlock();
     result == 0
 }
 
@@ -949,6 +953,7 @@ pub fn lookup_ghost(ap: &Arc<AutofsPoint>) -> u32 {
         return LKP_INDIRECT;
     }
     let entry = ap.entry();
+    entry.source_readlock();
     let entry_age = entry.lock().age;
     for map in entry.maps() {
         if entry_age > map.lock().age {
@@ -997,6 +1002,7 @@ pub fn lookup_ghost(ap: &Arc<AutofsPoint>) -> u32 {
             p = c.enumerate(Some(pos));
         }
     }
+    entry.source_unlock();
     LKP_INDIRECT
 }
 

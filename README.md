@@ -32,7 +32,7 @@ below), and so does this port.
 
 ## Status
 
-Phases 1 to 5 are done, and phase 6a (hostile input on the host) is in PR #10. `--dumpmaps` works for every map type
+Phases 1 to 5 and 6a are done, and phase 6b (hostile input on the VM) is in PR #11. `--dumpmaps` works for every map type
 hydra's build has, keys are looked up as the daemon looks them up (sun and amd maps; file,
 program, `multi`, `-hosts` and NIS maps), and the daemon runs indirect and direct mounts: startup
 and daemonizing, the master map with its amd sections, the kernel's mount and expire
@@ -44,9 +44,10 @@ servers (hydra's `/net` map works end to end), `-hosts` maps and amd `type:=host
 locations (the mount daemon's export lists), and NIS maps (libnsl's YP client, bound
 through binding files or ypbind). Everything matches C, byte for byte in some 300
 differential cases on the host (malformed, huge and garbage maps and configuration files,
-hostile keys and program maps among them) and in 55 daemon cases run as root on the test
-VM, and a rehearsal against a real NFS server on the second test VM. Next: phase 6b
-(hostile input on the VM).
+hostile keys and program maps among them) and in 66 daemon tests run as root on the test
+VM (hostile export lists, NIS answers, rpcbind and ping replies, keys walked into mount
+points, signal and expiry races, and descriptor and thread exhaustion among them), and a
+rehearsal against a real NFS server on the second test VM. Next: phase 7 (packaging).
 
 The plan and its status live in the [roadmap](#roadmap) below, which is updated as each
 step lands.
@@ -200,7 +201,7 @@ comes in two tiers:
      mounts, a reload, a replicated entry with a dead host: the same mounts and log as
      C). Found: a reload of a browsable `-hosts` map with a host mounted crashes C
      (QUIRKS.md).
-6. **Hostile input:** in two parts.
+6. **Hostile input (done):** in two parts.
    - **6a (done, PR #10):** on the host tier (`diff_hostile.rs`): malformed, huge
      (50000 entries, lines past `MAPENT_MAX_LEN`, keys past `KEY_MAX_LEN`) and garbage
      file, amd and master maps, include loops and chains past `MAX_INCLUDE_DEPTH`,
@@ -210,9 +211,19 @@ comes in two tiers:
      and program maps that flood, stall, emit garbage, close their output or die.
      Found: a program map with output on both pipes hangs the lookup for good, and an
      `nsswitch.conf` that is a directory makes C exit (QUIRKS.md).
-   - **6b (planned):** on the VM: hostile keys from processes walking into a mount
-     point, hostile `MOUNTPROC_EXPORT`, NIS and ping replies, kernel packets racing with
-     expiry and shutdown, and descriptor or thread exhaustion.
+   - **6b (done, PR #11):** on the VM (`diff_vm_hostile.rs`, with `fake-nfsd` sending
+     raw replies): hostile `MOUNTPROC_EXPORT` lists (odd and duplicate paths, NULs, huge
+     lengths, every rejection), NIS `ypmatch`, `yp_all` and ypbind answers (bad record
+     marks, short fragments, rejections), rpcbind and ping replies, keys walked into
+     mount points (shell and format characters, newlines, 255 and 256 bytes), signals
+     racing with lookups, concurrent walks, expiry racing with walkers, and the daemon
+     out of descriptors or threads. Found in C: a shutdown with lookups in flight waits
+     for them and exits leaving their mounts under a catatonic mount point, and an
+     undecodable reply holds a lookup until the RPC times out (QUIRKS.md). Fixed in the
+     port: lookups didn't hold the map source's read lock, so a shutdown ran through
+     them, and with no descriptor free a mount whose module isn't loaded now fails in
+     `dlopen()` as in C. Each VM case runs under a watchdog, so a hang fails that case
+     alone.
 7. **Packaging (planned):** a Gentoo ebuild in localrepo, rehearsed on the test VMs (the
    `/net` program map against a real NFS server, reloads, expiry, a server going away)
    with rpcbind-rs and nfs-utils-rs, then rolled back through a binary package of the C
