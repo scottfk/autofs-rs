@@ -32,25 +32,26 @@ below), and so does this port.
 
 ## Status
 
-Phases 1 to 6 are done, and phase 7 (packaging) is in PR #12. `--dumpmaps` works for every map type
-hydra's build has, keys are looked up as the daemon looks them up (sun and amd maps; file,
-program, `multi`, `-hosts` and NIS maps), and the daemon runs indirect and direct mounts: startup
-and daemonizing, the master map with its amd sections, the kernel's mount and expire
-requests, browsing, the negative cache, expiry, `SIGHUP`/`SIGUSR1`/`SIGUSR2`/`SIGTERM`,
-`-l` through the command FIFO, the ioctl fallback, multi-mount entries with their offset
-triggers, submounts (`-fstype=autofs`), restart over existing mounts, and every mount
-module, NFS included: replicated locations, proximity, and the probe that picks the
-servers (hydra's `/net` map works end to end), `-hosts` maps and amd `type:=host`
-locations (the mount daemon's export lists), and NIS maps (libnsl's YP client, bound
-through binding files or ypbind). Everything matches C, byte for byte in some 300
-differential cases on the host (malformed, huge and garbage maps and configuration files,
-hostile keys and program maps among them) and in 66 daemon tests run as root on the test
-VM (hostile export lists, NIS answers, rpcbind and ping replies, keys walked into mount
-points, signal and expiry races, and descriptor and thread exhaustion among them), and a
-rehearsal against a real NFS server on the second test VM. A Gentoo ebuild
-(`contrib/gentoo`, `net-fs/autofs-5.1.9_p9999`) installs it in place of C's automount;
-installed on the test VM with rpcbind-rs and nfs-utils-rs, it ran hydra's `/net` map
-against that server exactly as C did, and the VM went back to C through a binary package.
+All seven phases are done, and since 2026-11-29 hydra runs it (see
+[below](#how-hydra-uses-it)). `--dumpmaps` works for every map type hydra's build has,
+keys are looked up as the daemon looks them up (sun and amd maps; file, program, `multi`,
+`-hosts` and NIS maps), and the daemon runs indirect and direct mounts: startup and
+daemonizing, the master map with its amd sections, the kernel's mount and expire requests,
+browsing, the negative cache, expiry, `SIGHUP`/`SIGUSR1`/`SIGUSR2`/`SIGTERM`, `-l` through
+the command FIFO, the ioctl fallback, multi-mount entries with their offset triggers,
+submounts (`-fstype=autofs`), restart over existing mounts, and every mount module, NFS
+included: replicated locations, proximity, and the probe that picks the servers (hydra's
+`/net` map works end to end), `-hosts` maps and amd `type:=host` locations (the mount
+daemon's export lists), and NIS maps (libnsl's YP client, bound through binding files or
+ypbind). Everything matches C, byte for byte in some 300 differential cases on the host
+(malformed, huge and garbage maps and configuration files, hostile keys and program maps
+among them) and in 66 daemon tests run as root on the test VM (hostile export lists, NIS
+answers, rpcbind and ping replies, keys walked into mount points, signal and expiry races,
+and descriptor and thread exhaustion among them), and a rehearsal against a real NFS
+server on the second test VM. A Gentoo ebuild (`contrib/gentoo`,
+`net-fs/autofs-5.1.9_p9999`) installs it in place of C's automount; installed on the test
+VM with rpcbind-rs and nfs-utils-rs, it ran hydra's `/net` map against that server exactly
+as C did, and the VM went back to C through a binary package.
 
 The plan and its status live in the [roadmap](#roadmap) below, which is updated as each
 step lands.
@@ -72,12 +73,16 @@ The reference build imports and exports the same libc, libtirpc and libnsl symbo
 the installed daemon, library and modules. The one difference is a `memset` import in
 `lookup_multi.so`: the installed copy was built in March 2026 with an older GCC.
 
-How hydra uses it today: `autofs` is in the default runlevel, started by Gentoo's init
-script (`automount -p /var/run/autofs.pid`, `USE_MISC_DEVICE="yes"`), with
-`timeout = 300`, `browse_mode = no` and `mount_nfs_default_protocol = 4` in
-`autofs.conf`. The master map has one entry, `/net /etc/autofs/auto.netv4`, an
-executable (program) map that asks `showmount -e` for a host's first export and returns
-an NFSv4 mount of the server's `/`. That is how `/net/ronda` gets mounted.
+### How hydra uses it
+
+Since 2026-11-29, hydra runs `net-fs/autofs-5.1.9_p9999`: the Rust `automount`, on
+rpcbind-rs and nfs-utils-rs, alongside hydra's other ports. `autofs` is in the default
+runlevel, started by Gentoo's init script (`automount -p /var/run/autofs.pid`,
+`USE_MISC_DEVICE="yes"`), with `timeout = 300`, `browse_mode = no` and
+`mount_nfs_default_protocol = 4` in `autofs.conf`. The master map has one entry, `/net
+/etc/autofs/auto.netv4`, an executable (program) map that asks `showmount -e` for a host's
+first export and returns an NFSv4 mount of the server's `/`. That is how `/net/ronda` gets
+mounted.
 
 ## Layout
 
