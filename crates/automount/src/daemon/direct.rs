@@ -428,7 +428,7 @@ pub fn umount_autofs_offset(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
     if ioctlfd >= 0 {
         match dev_ioctl::askumount(logopt, ioctlfd) {
             Err(_) => {
-                logerr!("umount_autofs_offset", "558", "ioctl failed: {}", sys::strerror(sys::errno()));
+                logerr!("umount_autofs_offset", "565", "ioctl failed: {}", sys::strerror(sys::errno()));
                 if opened {
                     dev_ioctl::close(ioctlfd);
                 }

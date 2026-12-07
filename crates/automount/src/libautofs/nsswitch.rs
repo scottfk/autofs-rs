@@ -316,7 +316,7 @@ pub fn nsswitch_parse(list: &mut Vec<NssSource>) -> Result<(), ()> {
             sys::exit(2);
         }
         Err(e) => {
-            logerr!("open_fopen_r", "211", "failed to open file: {}", sys::strerror(e));
+            logerr!("open_fopen_r", "208", "failed to open file: {}", sys::strerror(e));
             logerr!("nsswitch_parse", "172", "couldn't open {}", NSSWITCH_FILE);
             return Err(());
         }

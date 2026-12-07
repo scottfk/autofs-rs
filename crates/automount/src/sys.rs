@@ -343,6 +343,13 @@ pub fn pipe_cloexec() -> Result<(Fd, Fd), i32> {
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 { Ok((fds[0], fds[1])) } else { Err(errno()) }
 }
 
+/// Block the calling thread for good (a C self-deadlock).
+pub fn block_forever() -> ! {
+    loop {
+        std::thread::park();
+    }
+}
+
 /// `close(fd)`.
 pub fn close(fd: Fd) -> i32 {
     // SAFETY: no memory-safety preconditions.
@@ -1467,7 +1474,7 @@ pub fn open_sock(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
     let fd = unsafe { libc::socket(domain, ty | libc::SOCK_CLOEXEC, protocol) };
     if fd == -1 {
         let e = errno();
-        logerr!("open_sock", "181", "failed to open socket: {}", strerror(e));
+        logerr!("open_sock", "178", "failed to open socket: {}", strerror(e));
         set_errno(e);
     }
     fd

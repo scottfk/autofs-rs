@@ -56,7 +56,7 @@ pub fn read_mount_table(path: &[u8]) -> Option<Vec<Mnt>> {
     let data = match sys::read_file(path) {
         Ok(d) => d,
         Err(e) => {
-            logerr!("open_fopen_r", "211", "failed to open file: {}", sys::strerror(e));
+            logerr!("open_fopen_r", "208", "failed to open file: {}", sys::strerror(e));
             return None;
         }
     };
@@ -395,8 +395,10 @@ pub fn tsv() -> Option<Tsv> {
     TSV.with(|t| t.borrow().clone())
 }
 
-/// `set_tsd_user_vars()`. Without a passwd entry the thread keeps what it had.
+/// `set_tsd_user_vars()`. The previous request's variables go first, so
+/// without a passwd entry the thread has none.
 pub fn set_tsd_user_vars(logopt: u32, uid: u32, gid: u32) {
+    TSV.with(|t| *t.borrow_mut() = None);
     let Some((user, home)) = sys::getpwuid(uid) else {
         error!(logopt, "set_tsd_user_vars", "failed to get passwd info from getpwuid_r");
         return;
@@ -479,21 +481,24 @@ pub fn ext_mount_add(path: &[u8], umount: Option<&[u8]>) -> bool {
     true
 }
 
-/// `ext_mount_remove()`: true when the last use went.
+/// `ext_mount_remove()`: drop a use; true when the entry went (no uses left
+/// and nothing mounted there any more).
 pub fn ext_mount_remove(path: &[u8]) -> bool {
     let mut g = EXT_MOUNTS.lock().unwrap();
     let Some(i) = g.iter().position(|e| cstr::eq(&e.mp, path)) else { return false };
-    g[i].refs -= 1;
     if g[i].refs != 0 {
-        return false;
+        g[i].refs -= 1;
     }
-    g.remove(i);
-    true
+    if g[i].refs == 0 && !is_mounted(path, MNTS_REAL) {
+        g.remove(i);
+        return true;
+    }
+    false
 }
 
-/// `ext_mount_inuse()`: the external mount's use count.
-pub fn ext_mount_inuse(path: &[u8]) -> u32 {
-    EXT_MOUNTS.lock().unwrap().iter().find(|e| cstr::eq(&e.mp, path)).map_or(0, |e| e.refs)
+/// `ext_mount_inuse()`: whether there's an entry for `path`.
+pub fn ext_mount_inuse(path: &[u8]) -> bool {
+    EXT_MOUNTS.lock().unwrap().iter().any(|e| cstr::eq(&e.mp, path))
 }
 
 /// A `struct mnt_list`, as far as amd mounts use it.
@@ -736,16 +741,14 @@ pub fn mnts_add_submount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>
     true
 }
 
-/// `umount_ent()` (the daemon isn't shutting down here): unmount `path`; what
-/// `is_mounted()` says afterwards.
-pub fn umount_ent(logopt: u32, path: &[u8]) -> i32 {
-    umount_ent_state(logopt, path, crate::daemon::state::ST_INIT)
-}
-
-/// `umount_ent()` for a point in `state`: a forced shutdown unmounts lazily,
-/// and a shutdown checks that the mount really went.
-pub fn umount_ent_state(logopt: u32, path: &[u8], state: i32) -> i32 {
+/// `umount_ent()`: unmount `path` (lazily in a forced shutdown); what
+/// `is_mounted()` says afterwards. When it's gone and the daemon made `ap`'s
+/// mount point and isn't browsing, the directory goes too.
+pub fn umount_ent(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, path: &[u8]) -> i32 {
+    use crate::daemon::master::{MOUNT_FLAG_DIR_CREATED, MOUNT_FLAG_GHOST};
     use crate::daemon::state::{ST_SHUTDOWN, ST_SHUTDOWN_FORCE};
+    let logopt = ap.logopt();
+    let state = ap.lock().state;
     let rv = if state != ST_SHUTDOWN_FORCE {
         crate::daemon::spawn::spawn_umount(logopt, &[path])
     } else {
@@ -764,45 +767,65 @@ pub fn umount_ent_state(logopt: u32, path: &[u8], state: i32) -> i32 {
     }
     if mounted == 0 {
         mnts_remove_mount(path, MNTS_MOUNTED);
+        let flags = ap.lock().flags;
+        if flags & MOUNT_FLAG_DIR_CREATED != 0 && flags & MOUNT_FLAG_GHOST == 0 && sys::rmdir(path) == -1 {
+            let e = sys::errno();
+            warn!(logopt, "failed to remove dir {}: {}", path, sys::strerror(e));
+        }
     }
     mounted
 }
 
-/// `umount_amd_ext_mount()`: drop a use of an external mount, unmounting it
-/// (with its `umount` command if it has one) with the last.
-pub fn umount_amd_ext_mount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, path: &[u8]) -> i32 {
+/// `umount_amd_ext_mount()`: unmount the external mount at `path` (with its
+/// `umount` command if it has one) unless others use it; with `remove`, drop
+/// this use. 1 on success, 0 on failure.
+pub fn umount_amd_ext_mount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, path: &[u8], remove: bool) -> i32 {
     let logopt = ap.logopt();
     let (mp, umount) = {
         let g = EXT_MOUNTS.lock().unwrap();
-        match g.iter().find(|e| cstr::eq(&e.mp, path)) {
-            None => return 1,
-            Some(e) => (e.mp.clone(), e.umount.clone()),
+        let Some(e) = g.iter().find(|e| cstr::eq(&e.mp, path)) else { return 0 };
+        if e.refs > 1 {
+            let mp = e.mp.clone();
+            drop(g);
+            if !remove {
+                error!(logopt, "umount_amd_ext_mount", "reference count mismatch, called with remove false");
+            } else {
+                ext_mount_remove(&mp);
+            }
+            return 1;
+        }
+        // Checked with the table locked, as in C.
+        if !is_mounted(&e.mp, MNTS_REAL) {
+            let mp = e.mp.clone();
+            drop(g);
+            error!(logopt, "umount_amd_ext_mount", "failed to umount program mount at {}", mp);
+            if remove {
+                ext_mount_remove(&mp);
+            }
+            return 1;
+        }
+        (e.mp.clone(), e.umount.clone())
+    };
+    let rv = match umount {
+        None => (umount_ent(ap, &mp) == 0) as i32,
+        Some(umount) => {
+            let Some((prog, argv)) = crate::libautofs::parse_subs::construct_argv(&umount) else {
+                error!(logopt, "umount_amd_ext_mount", "failed to allocate args for umount of {}", mp);
+                return 0;
+            };
+            let ret = crate::daemon::spawn::spawnv(logopt, &prog, &argv);
+            (libc::WIFEXITED(ret) && libc::WEXITSTATUS(ret) == 0) as i32
         }
     };
-    if let Some(umount) = umount {
-        let Some((prog, argv)) = crate::libautofs::parse_subs::construct_argv(&umount) else { return 1 };
-        if !ext_mount_remove(&mp) {
-            return 0;
-        }
-        let rv = crate::daemon::spawn::spawnv(logopt, &prog, &argv);
-        if rv == -1 || (libc::WIFEXITED(rv) && libc::WEXITSTATUS(rv) != 0) {
-            error!(logopt, "umount_amd_ext_mount", "failed to umount program mount at {}", mp);
-            return rv;
-        }
-        debug!(logopt, "umount_amd_ext_mount", "umounted program mount at {}", mp);
+    if is_mounted(&mp, MNTS_REAL) {
+        error!(logopt, "umount_amd_ext_mount", "failed to umount external mount {}", mp);
+    } else {
+        info!(logopt, "umounted external mount {}", mp);
         let dev = ap.lock().dev;
         crate::daemon::automount::rmdir_path(ap, &mp, dev);
-        return 0;
     }
-    let mut rv = 1;
-    if ext_mount_remove(&mp) {
-        let state = ap.lock().state;
-        rv = umount_ent_state(logopt, &mp, state);
-        if rv != 0 {
-            error!(logopt, "umount_amd_ext_mount", "failed to umount external mount {}", mp);
-        } else {
-            debug!(logopt, "umount_amd_ext_mount", "umounted external mount {}", mp);
-        }
+    if remove {
+        ext_mount_remove(&mp);
     }
     rv
 }
@@ -1430,7 +1453,7 @@ fn tree_mapent_umount_offset(ap: &Ap, mc: &Mc, oe: u64) -> i32 {
     let Some((key, ioctlfd)) = me_get(mc, oe, |e| (e.key.clone(), e.ioctlfd)) else { return ret };
     // An offset removed from the multi-mount with an active mount: invalidate
     // it rather than mount it again.
-    if (ioctlfd != -1 || is_mounted(&key, MNTS_REAL)) && umount_ent_state(logopt, &key, ap.lock().state) != 0 {
+    if (ioctlfd != -1 || is_mounted(&key, MNTS_REAL)) && umount_ent(ap, &key) != 0 {
         debug!(logopt, "tree_mapent_umount_offset", "offset {} has active mount, invalidate", key);
         me_set(mc, oe, |e| e.mapent = None);
         return 0;
@@ -1459,6 +1482,8 @@ fn tree_mapent_umount_offset(ap: &Ap, mc: &Mc, oe: u64) -> i32 {
 /// `tree_mapent_mount_offsets()`: the offsets nested directly in `oe`.
 pub fn tree_mapent_mount_offsets(ap: &Ap, mc: &Mc, oe: u64, nonstrict: bool) -> i32 {
     let strict = !nonstrict;
+    let key = me_get(mc, oe, |e| e.key.clone()).unwrap_or_default();
+    debug!(ap.logopt(), "tree_mapent_mount_offsets", "mounting offsets at base {}", crate::libautofs::cstr::c(&key));
     traverse_subtree(mc, oe, oe, strict, &mut |n| {
         let Some((has_mapent, age, root)) = me_get(mc, n, |e| (e.mapent.is_some(), e.age, e.mm_root)) else {
             return 1;
@@ -1503,7 +1528,7 @@ pub fn tree_mapent_umount_offsets(ap: &Ap, mc: &Mc, oe: u64) -> i32 {
         // triggers back.
         if is_mounted(&mp, MNTS_REAL) {
             info!(logopt, "unmounting dir = {}", mp);
-            if umount_ent_state(logopt, &mp, ap.lock().state) != 0 {
+            if umount_ent(ap, &mp) != 0 {
                 if tree_mapent_mount_offsets(ap, mc, oe, true) == 0 {
                     warn!(logopt, "failed to remount offset triggers");
                 }

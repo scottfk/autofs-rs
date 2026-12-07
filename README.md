@@ -8,7 +8,7 @@ to [rpcbind-rs](https://github.com/scottfk/rpcbind-rs) and
 
 ## Goals
 
-- **Drop-in compatible with autofs 5.1.9** (Gentoo's `net-fs/autofs`), as built for hydra:
+- **Drop-in compatible with autofs 5.2.0** (Gentoo's `net-fs/autofs`), as built for hydra:
   the same options; the same handling of `/etc/autofs/autofs.conf`, `/etc/conf.d/autofs`,
   `/etc/nsswitch.conf`, the master map and the `file`, `program`, `dir`, `multi`, `hosts`,
   `userhome`, `yp` and `nisplus` maps, in both sun and amd formats; the same mounts, made
@@ -56,8 +56,15 @@ as C did, and the VM went back to C through a binary package.
 The plan and its status live in the [roadmap](#roadmap) below, which is updated as each
 step lands.
 
-The reference is the `autofs-5.1.9` release tarball plus Gentoo's
-`autofs-5.1.9-c99.patch`, built as `net-fs/autofs-5.1.9-r2` builds it
+**Gentoo update to `net-fs/autofs-5.2.0` (in progress, issue #14):** the reference is
+now autofs 5.2.0 and the ebuild is `net-fs/autofs-5.2.0_p9999`. Ported so far: the
+library, amd (per-mount `umount`, `nounmount` and `utimeout` options), `mount_cifs`,
+`-hosts` and the host-tier tests; the daemon's 5.2.0 changes (direct and indirect
+mounts, expiry, `spawn.c`, `mount_nfs.c`, the master map) are still to do, so the
+statements above about the daemon describe 5.1.9 until they land.
+
+The reference is the `autofs-5.2.0` release tarball, with no Gentoo patches, built as
+`net-fs/autofs-5.2.0` builds it
 ([tools/build-reference.sh](tools/build-reference.sh)), against the system libtirpc 1.3.7
 and libnsl:
 
@@ -65,7 +72,7 @@ and libnsl:
   Hesiod lookups, no mount locking, no systemd support;
 - `--with-confdir=/etc/conf.d --with-mapdir=/etc/autofs --enable-sloppy-mount
   --enable-force-shutdown --enable-ignore-busy --disable-ext-env`;
-- `/usr/sbin/automount`, `/usr/lib64/libautofs.so`, and 17 modules in
+- `/usr/sbin/automount`, `/usr/lib64/libautofs.so`, and 18 modules in
   `/usr/lib64/autofs` (plus five compatibility symlinks such as `mount_nfs4.so` and
   `lookup_files.so`).
 
@@ -242,6 +249,14 @@ comes in two tiers:
    negative cache), and a stop. C alone, then autofs-rs with rpcbind-rs and nfs-utils-rs,
    then C again after a rollback through a binary package of the C build: the same
    steps and the same log, but for thread ids.
+
+Gentoo updates (the reference follows Gentoo's `net-fs/autofs` ebuild):
+
+- **autofs 5.2.0 (in progress, issue #14):** reference and tooling moved
+  (`tools/GENTOO_EBUILD`, `tools/REFERENCE_TAG`, `tools/build-reference.sh`), the ebuild
+  renamed to `net-fs/autofs-5.2.0_p9999` without the c99 patch (upstream has it), the
+  library, amd, `mount_cifs` and `-hosts` changes ported with host-tier tests, and four
+  quirks 5.2.0 fixed removed from QUIRKS.md. To do: the daemon changes, then the VM tier.
 
 Open questions, to settle in the phase where they come up:
 

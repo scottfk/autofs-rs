@@ -86,6 +86,7 @@ const MODULES: &[(&str, Option<&str>)] = &[
     ("mount_autofs.so", None),
     ("mount_bind.so", None),
     ("mount_changer.so", None),
+    ("mount_cifs.so", None),
     ("mount_ext2.so", None),
     ("mount_ext3.so", Some("mount_ext2.so")),
     ("mount_ext4.so", Some("mount_ext2.so")),
@@ -629,6 +630,14 @@ pub fn c_impl() -> Impl {
             None => setup.push(format!("cp {} \"$R/cmod/\"", q(mods.join(name).to_str().unwrap()))),
         }
     }
+    // A host running the autofs-rs package has no /usr/lib64/autofs: give the
+    // sandbox a /usr/lib64 of links to the host's entries plus an autofs
+    // directory (as for /etc; hydra's kernel has no overlayfs). The links are
+    // made on a tmpfs elsewhere, since ln needs the libraries itself.
+    setup.push(
+        "[ -d /usr/lib64/autofs ] || { mkdir -p \"$R/hostl64\" \"$R/l64\" && mount --bind /usr/lib64 \"$R/hostl64\" && mount -t tmpfs -o mode=755 tmpfs \"$R/l64\" && ln -s \"$R\"/hostl64/* \"$R/l64/\" && mkdir \"$R/l64/autofs\" && mount --bind \"$R/l64\" /usr/lib64; } || exit 97"
+            .to_string(),
+    );
     setup.push("mount --bind \"$R/cmod\" /usr/lib64/autofs".to_string());
     Impl {
         label: "c",
@@ -726,7 +735,9 @@ pub fn c_drv_impl() -> Impl {
     let d = c_driver_dir();
     c.bin = d.join("drv");
     for (name, target) in MODULES {
-        if !name.starts_with("mount_") {
+        // mount_cifs.so stays the reference's own, over the recording generic
+        // module (as in the Rust driver).
+        if !name.starts_with("mount_") || *name == "mount_cifs.so" {
             continue;
         }
         let line = match target {

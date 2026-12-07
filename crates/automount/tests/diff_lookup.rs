@@ -264,3 +264,24 @@ fn lookup_dequote_edges() {
     // stops at index 1, not 0.
     check_drv(many("lk_dequote", "", "escopt -\\  s:/x\ntrail \"s:/q\\\"\" \n", &["escopt", "trail"]));
 }
+
+#[test]
+fn lookup_cifs() {
+    // autofs 5.2.0's mount_cifs: options tidied and passed to the generic
+    // module; Kerberos options need cruid=, and an empty option counts as one.
+    let map = "plain -fstype=cifs,rw,uid=1 ://srv/share\n\
+               none -fstype=cifs ://srv/share\n\
+               commas -fstype=cifs,,,rw,,ro ://srv/share\n\
+               trailing -fstype=cifs,rw, ://srv/share\n\
+               krb -fstype=cifs,sec=krb5 ://srv/share\n\
+               krbi -fstype=cifs,sec=krb5i,rw ://srv/share\n\
+               krbx -fstype=cifs,sec=krb5x,cruid=1000 ://srv/share\n\
+               krbcruid -fstype=cifs,sec=krb5,cruid=1000 ://srv/share\n\
+               * -fstype=cifs,rw ://srv/&\n";
+    let keys = ["plain", "none", "commas", "trailing", "krb", "krbi", "krbx", "wild"];
+    check_drv(many("lk_cifs", "", map, &keys));
+    check_drv(many("lk_cifs_verbose", "", map, &["plain", "krb"]).conf("[ autofs ]\nmount_verbose = yes\n"));
+    // With cruid= too, the test for the map entry is the wrong way round: the
+    // entry is found, the mount fails and the lookup hangs for good (in both,
+    // so it isn't run here; see QUIRKS.md).
+}

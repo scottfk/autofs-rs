@@ -23,7 +23,7 @@ fn open_pipe() -> Option<(sys::Fd, sys::Fd)> {
     match sys::pipe_cloexec() {
         Ok(p) => Some(p),
         Err(e) => {
-            logerr!("open_pipe", "161", "failed to open pipe: {}", sys::strerror(e));
+            logerr!("open_pipe", "158", "failed to open pipe: {}", sys::strerror(e));
             None
         }
     }

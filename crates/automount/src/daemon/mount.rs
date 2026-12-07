@@ -7,7 +7,7 @@ use crate::daemon::module;
 use crate::libautofs::cstr;
 
 /// File systems known not to work with the `generic` module.
-const NOT_GENERIC: [&[u8]; 6] = [b"nfs", b"userfs", b"afs", b"autofs", b"changer", b"bind"];
+const NOT_GENERIC: [&[u8]; 7] = [b"nfs", b"userfs", b"afs", b"autofs", b"changer", b"bind", b"cifs"];
 
 /// `do_mount()`.
 pub fn do_mount(
@@ -45,5 +45,10 @@ pub fn do_mount(
     }
     let rv = m.mount(ap, root, name, what, fstype, options);
     module::close_mount(m);
+    if crate::modules::mount_cifs::CACHE_READ_LOCK_LEAKED.with(|l| l.get()) {
+        // C's mount_cifs left the map cache read locked; this thread's next
+        // cache write lock never returns.
+        crate::sys::block_forever();
+    }
     rv
 }

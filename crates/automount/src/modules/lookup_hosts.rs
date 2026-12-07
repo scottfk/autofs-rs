@@ -181,6 +181,11 @@ impl LookupHosts {
                 // Export entries are in the cache as direct mounts: a name
                 // starting with a slash is a mount of one of them.
                 if name.first() == Some(&b'/') {
+                    // A negative entry: an offset NFS mounted itself, which a
+                    // multi-mount must be able to ignore.
+                    if m.is_none() {
+                        return NSS_STATUS_SUCCESS;
+                    }
                     mapent = m;
                 }
             }

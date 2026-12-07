@@ -12,6 +12,7 @@ pub mod mount_afs;
 pub mod mount_autofs;
 pub mod mount_bind;
 pub mod mount_changer;
+pub mod mount_cifs;
 pub mod mount_ext2;
 pub mod mount_generic;
 pub mod mount_nfs;

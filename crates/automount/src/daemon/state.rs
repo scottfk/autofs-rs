@@ -241,7 +241,7 @@ pub fn spawn_detached(name: &str, f: impl FnOnce() + Send + 'static) -> Option<u
 
 /// `expire_proc()`: start the expire thread.
 fn expire_proc(ap: &Arc<AutofsPoint>, how: u32) -> i32 {
-    c_assert!(ap.lock().exp_thread == 0, "state.c", "219", "ap->exp_thread == 0");
+    c_assert!(ap.lock().exp_thread == 0, "state.c", "230", "ap->exp_thread == 0");
     let hs = Arc::new(Handshake::new());
     hs.hold();
     let (ap2, hs2) = (ap.clone(), hs.clone());
@@ -441,8 +441,8 @@ fn readmap_direct(ap: &Arc<AutofsPoint>, now: i64) {
 fn st_readmap(ap: &Arc<AutofsPoint>) -> bool {
     let now = sys::monotonic_time();
     debug!(ap.logopt(), "st_readmap", "state {} path {}", state_of(ap), ap.path());
-    c_assert!(state_of(ap) == ST_READY, "state.c", "516", "ap->state == ST_READY");
-    c_assert!(ap.lock().readmap_thread == 0, "state.c", "517", "ap->readmap_thread == 0");
+    c_assert!(state_of(ap) == ST_READY, "state.c", "521", "ap->state == ST_READY");
+    c_assert!(ap.lock().readmap_thread == 0, "state.c", "522", "ap->readmap_thread == 0");
     set_state(ap, ST_READMAP);
     let hs = Arc::new(Handshake::new());
     hs.hold();
@@ -466,13 +466,13 @@ fn start_expire(ap: &Arc<AutofsPoint>, func: &str, from_ok: &[i32], new: i32, ho
     let m = bfmt!("{}: state {} path {}", func, state_of(ap), ap.path());
     crate::libautofs::log::log_debug(ap.logopt(), &m);
     if !from_ok.contains(&state_of(ap)) {
-        // assert() at state.c:578 (st_prepare_shutdown), 603
-        // (st_force_shutdown), 642 (st_prune) and 662 (st_expire).
+        // assert() at state.c:583 (st_prepare_shutdown), 608
+        // (st_force_shutdown), 647 (st_prune) and 667 (st_expire).
         let (line, text): (&str, &str) = match func {
-            "st_prepare_shutdown" => ("578", "ap->state == ST_READY || ap->state == ST_EXPIRE"),
-            "st_force_shutdown" => ("603", "ap->state == ST_READY || ap->state == ST_EXPIRE"),
-            "st_prune" => ("642", "ap->state == ST_READY"),
-            _ => ("662", "ap->state == ST_READY"),
+            "st_prepare_shutdown" => ("583", "ap->state == ST_READY || ap->state == ST_EXPIRE"),
+            "st_force_shutdown" => ("608", "ap->state == ST_READY || ap->state == ST_EXPIRE"),
+            "st_prune" => ("647", "ap->state == ST_READY"),
+            _ => ("667", "ap->state == ST_READY"),
         };
         crate::libautofs::log::logmsg(&bfmt!("state.c:{}: assertion failed: {}", line, text));
     }
@@ -492,7 +492,7 @@ fn st_shutdown(ap: &Arc<AutofsPoint>) -> bool {
     c_assert!(
         matches!(state_of(ap), ST_SHUTDOWN_PENDING | ST_SHUTDOWN_FORCE),
         "state.c",
-        "628",
+        "633",
         "ap->state == ST_SHUTDOWN_PENDING || ap->state == ST_SHUTDOWN_FORCE"
     );
     set_state(ap, ST_SHUTDOWN);

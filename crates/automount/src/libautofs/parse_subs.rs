@@ -483,9 +483,9 @@ pub struct Selector {
     pub arg2: Option<Vec<u8>>,
 }
 
-const MASK_A: u32 = 0x7F00_0000;
-const MASK_B: u32 = 0xBFFF_0000;
-const MASK_C: u32 = 0xDFFF_FF00;
+const MASK_A: u32 = 0xFF00_0000;
+const MASK_B: u32 = 0xFFFF_0000;
+const MASK_C: u32 = 0xFFFF_FF00;
 const NI_MAXHOST: usize = 1025;
 const INET_ADDRSTRLEN: usize = 16;
 const MAX_NETWORK_LEN: usize = 255;
@@ -521,7 +521,7 @@ pub fn get_proximity(host: &sys::SockAddr) -> u32 {
     let ifa = match sys::getifaddrs() {
         Ok(i) => i,
         Err(e) => {
-            logerr!("get_proximity", "267", "getifaddrs: {}", sys::strerror(e));
+            logerr!("get_proximity", "264", "getifaddrs: {}", sys::strerror(e));
             return PROXIMITY_ERROR;
         }
     };
@@ -701,7 +701,7 @@ pub fn get_network_proximity(name: Option<&[u8]>) -> u32 {
         Err(e) => {
             logerr!(
                 "get_network_proximity",
-                "515",
+                "512",
                 "hostname lookup for {} failed: {}",
                 name_or_num,
                 sys::gai_strerror(e)
@@ -746,10 +746,10 @@ const MAX_OPTION_LEN: usize = 40;
 
 /// `merge_options()`: `opt1`'s options that `opt2` doesn't override, then `opt2`.
 ///
-/// QUIRK: the running length is reset (`resultlen =+ ...`) instead of added to
-/// for most options, so the length checks can pass while the 257-byte result
-/// buffer overflows, which `_FORTIFY_SOURCE` stops; an `opt1` of 257 bytes or
-/// more trips it too.
+/// A `name=value` option counts with its value in the option length check
+/// (`this_len` is measured before the `=` is cut). An option that brings the
+/// result to exactly 256 bytes still overruns the 257-byte buffer with its
+/// `,` and NUL, which `_FORTIFY_SOURCE` stops.
 pub fn merge_options(opt1: Option<&[u8]>, opt2: Option<&[u8]>) -> Option<Vec<u8>> {
     let o1 = opt1.map(cstr::c).filter(|o| !o.is_empty());
     let o2 = opt2.map(cstr::c).filter(|o| !o.is_empty());
@@ -763,8 +763,7 @@ pub fn merge_options(opt1: Option<&[u8]>, opt2: Option<&[u8]>) -> Option<Vec<u8>
         return Some(o1.to_vec());
     }
     if o1.len() > MAX_OPTIONS_LEN {
-        // strcpy(str, opt1) into str[MAX_OPTIONS_LEN + 1].
-        sys::chk_fail();
+        return None;
     }
     let mut result: Vec<u8> = Vec::new();
     let cat = |result: &mut Vec<u8>, s: &[u8]| {
@@ -779,7 +778,7 @@ pub fn merge_options(opt1: Option<&[u8]>, opt2: Option<&[u8]>) -> Option<Vec<u8>
         if let Some(eq) = cstr::strchr(tok, b'=') {
             this = &tok[..eq];
             if !hasopt(o2, this) {
-                if resultlen + this.len() > MAX_OPTIONS_LEN {
+                if resultlen + tok.len() > MAX_OPTIONS_LEN {
                     return None;
                 }
                 cat(&mut result, tok);
@@ -806,7 +805,8 @@ pub fn merge_options(opt1: Option<&[u8]>, opt2: Option<&[u8]>) -> Option<Vec<u8>
                 continue;
             }
         } else {
-            if this.len() + 2 > MAX_OPTION_LEN {
+            // this_len: the whole option, `=value` included.
+            if tok.len() + 2 > MAX_OPTION_LEN {
                 return None;
             }
             if hasopt(o2, &[b"no", this].concat()) {
@@ -821,7 +821,7 @@ pub fn merge_options(opt1: Option<&[u8]>, opt2: Option<&[u8]>) -> Option<Vec<u8>
         }
         cat(&mut result, this);
         cat(&mut result, b",");
-        resultlen = this.len() + 1;
+        resultlen += this.len() + 1;
     }
     if resultlen + o2.len() > MAX_OPTIONS_LEN {
         return None;

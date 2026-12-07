@@ -331,6 +331,28 @@ pub fn timeout(ioctlfd: Fd, timeout: i64) -> i32 {
     if dev_ioctl(devfd, sys::AUTOFS_DEV_IOCTL_TIMEOUT, &mut prm) == -1 { -1 } else { 0 }
 }
 
+/// `ops->timeout` with a path: the timeout of the mount at `mp` (a key
+/// directly under the autofs mount at `ioctlfd`), kernel protocol 5.06 on.
+///
+/// QUIRK: without `/dev/autofs` (`ioctl_timeout()`) the path is ignored and
+/// the timeout set is the whole autofs mount's.
+pub fn timeout_path(logopt: u32, ioctlfd: Fd, mp: &[u8], timeout: i64) -> i32 {
+    let (k, devfd) = ops();
+    if k == Kind::Legacy {
+        let mut t = timeout;
+        return sys::ioctl_long_ptr(ioctlfd, sys::AUTOFS_IOC_SETTIMEOUT, &mut t);
+    }
+    let (major, minor) = (crate::libautofs::mounts::get_kver_major(), crate::libautofs::mounts::get_kver_minor());
+    if major < 5 || (major == 5 && minor < 6) {
+        error!(logopt, "dev_ioctl_timeout", "per-mount expire timeout not supported by kernel.");
+        return -1;
+    }
+    let mut prm = Param::new(Some(mp));
+    prm.head().ioctlfd = ioctlfd;
+    *prm.arg64() = timeout as u64;
+    if dev_ioctl(devfd, sys::AUTOFS_DEV_IOCTL_TIMEOUT, &mut prm) == -1 { -1 } else { 0 }
+}
+
 /// `ops->requester`: (uid, gid) of the last request at `path`.
 pub fn requester(ioctlfd: Fd, path: &[u8]) -> Option<Result<(u32, u32), i32>> {
     let (k, devfd) = ops();

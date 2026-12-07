@@ -23,7 +23,6 @@ use crate::libautofs::flex::{self, Act, Scanner};
 use crate::libautofs::log;
 use crate::libautofs::macros::{self, SubstVar};
 use crate::libautofs::parse_subs::{self, SEL_COMP_EQUAL, SEL_COMP_NONE, SEL_COMP_NOT, SEL_COMP_NOTEQUAL, Selector};
-use crate::sys;
 use crate::tables::{amd_parse as ap_, amd_tok as at};
 
 pub const AMD_MOUNT_TYPE_NONE: u64 = 0x0000_0000;
@@ -43,9 +42,15 @@ pub const AMD_MOUNT_TYPE_CACHEFS: u64 = 0x0000_1000;
 pub const AMD_MOUNT_TYPE_CDFS: u64 = 0x0000_2000;
 pub const AMD_MOUNT_TYPE_PROGRAM: u64 = 0x0000_4000;
 pub const AMD_MOUNT_TYPE_MASK: u64 = 0x0000_ffff;
-pub const AMD_ENTRY_CUT: u64 = 0x0001_0000;
-pub const AMD_DEFAULTS_MERGE: u64 = 0x0100_0000;
-pub const AMD_DEFAULTS_RESET: u64 = 0x0200_0000;
+pub const AMD_MOUNT_OPT_UNMOUNT: u64 = 0x0001_0000;
+pub const AMD_MOUNT_OPT_NOUNMOUNT: u64 = 0x0002_0000;
+pub const AMD_MOUNT_OPT_UTIMEOUT: u64 = 0x0004_0000;
+pub const AMD_MOUNT_OPT_MASK: u64 = 0x00ff_0000;
+
+/// In `entry_flags`.
+pub const AMD_DEFAULTS_MERGE: u32 = 0x0001;
+pub const AMD_DEFAULTS_RESET: u32 = 0x0002;
+pub const AMD_ENTRY_CUT: u32 = 0x0100;
 
 pub const AMD_CACHE_OPTION_NONE: u32 = 0x0000;
 pub const AMD_CACHE_OPTION_INC: u32 = 0x0001;
@@ -61,7 +66,10 @@ const MAX_OPTS_LEN: usize = 1024;
 pub struct AmdEntry {
     pub path: Option<Vec<u8>>,
     pub flags: u64,
+    /// `unsigned int utimeout`: -1 (all ones) when not set.
+    pub utimeout: u32,
     pub cache_opts: u32,
+    pub entry_flags: u32,
     pub ty: Option<Vec<u8>>,
     pub map_type: Option<Vec<u8>>,
     pub pref: Option<Vec<u8>>,
@@ -275,23 +283,21 @@ impl Parse<'_> {
         Some(tmp)
     }
 
-    /// `prepend_opt()`: `opt,` in front of the options so far, fortified.
-    fn prepend_opt(&mut self, opt: &[u8]) {
-        let opt = cstr::c(opt);
-        let mut new = opt.to_vec();
-        if new.len() >= MAX_OPTS_LEN {
-            sys::chk_fail();
-        }
+    /// `prepend_opt()`: `opt,` in front of the options so far; false (and
+    /// nothing changed) when the result wouldn't fit.
+    fn prepend_opt(&mut self, opt: &[u8]) -> bool {
+        let mut new = cstr::c(opt).to_vec();
         let dest = cstr::c(&self.opts).to_vec();
         if !dest.is_empty() {
             new.push(b',');
             new.extend_from_slice(&dest);
-            if new.len() >= MAX_OPTS_LEN {
-                sys::chk_fail();
-            }
         }
-        // memmove(dest, new, strlen(new)): no terminating NUL is copied.
+        if new.len() >= MAX_OPTS_LEN {
+            return false;
+        }
         self.opts[..new.len()].copy_from_slice(&new);
+        self.opts[new.len()] = 0;
+        true
     }
 
     fn opts_str(&self) -> Vec<u8> {
@@ -472,6 +478,9 @@ impl Parse<'_> {
             new.path = e.path;
         }
         new.flags = e.flags;
+        new.utimeout = e.utimeout;
+        new.cache_opts = e.cache_opts;
+        new.entry_flags = e.entry_flags;
         new.ty = e.ty;
         new.map_type = e.map_type;
         new.pref = e.pref;
@@ -486,7 +495,8 @@ impl Parse<'_> {
         new.mount = e.mount;
         new.umount = e.umount;
         new.selector = e.selector;
-        // The memset() also clears cache_opts, which isn't copied.
+        // The memset() leaves the next location with flags and utimeout 0, not
+        // local_init_vars()'s AMD_MOUNT_OPT_UNMOUNT and -1.
         self.entries.push(new);
         true
     }
@@ -578,9 +588,10 @@ impl Parse<'_> {
         Flow::Continue
     }
 
-    /// `options: OPTION`.
-    fn last_option(&mut self, o: &[u8]) {
-        if cstr::eq(o, b"fullybrowsable") || cstr::eq(o, b"nounmount") {
+    /// `match_mnt_option()`: whether `o` goes into the options; the ones
+    /// autofs handles itself (or ignores) don't.
+    fn match_mnt_option(&mut self, o: &[u8]) -> bool {
+        if cstr::eq(o, b"fullybrowsable") {
             self.amd_info(&bfmt!("option {} is not currently implemented, ignored", o));
         } else if cstr::neq(o, b"ping=", 5)
             || cstr::neq(o, b"retry=", 6)
@@ -589,16 +600,61 @@ impl Parse<'_> {
             || cstr::eq(o, b"xlatecookie")
         {
             self.amd_info(&bfmt!("option {} is not used by autofs, ignored", o));
+        } else if cstr::eq(o, b"umount") {
+            self.entry.flags &= !AMD_MOUNT_OPT_NOUNMOUNT;
+            self.entry.flags |= AMD_MOUNT_OPT_UNMOUNT;
+        } else if cstr::eq(o, b"nounmount") {
+            if self.entry.flags & AMD_MOUNT_TYPE_AUTO != 0 {
+                // A failure here isn't reported.
+                self.prepend_opt(b"timeout=0");
+            } else {
+                self.entry.flags &= !AMD_MOUNT_OPT_UNMOUNT;
+                self.entry.flags |= AMD_MOUNT_OPT_NOUNMOUNT;
+                self.entry.utimeout = 0;
+            }
         } else if cstr::neq(o, b"utimeout=", 9) {
             if self.entry.flags & AMD_MOUNT_TYPE_AUTO != 0 {
                 self.prepend_opt(&o[1..]);
-            } else {
-                self.amd_info(b"umount timeout can't be used for other than type \"auto\" with autofs, ignored");
+            } else if let Some(tout) = sscanf_lu(&cstr::c(o)[9..]) {
+                self.entry.flags |= AMD_MOUNT_OPT_UTIMEOUT;
+                self.entry.utimeout = tout as u32;
             }
         } else {
-            self.prepend_opt(o);
+            return true;
+        }
+        false
+    }
+
+    /// `options: OPTION`, `OPTION COMMA options` and `OPTION COMMA`.
+    fn option(&mut self, o: &[u8]) -> Flow {
+        if self.match_mnt_option(o) && !self.prepend_opt(o) {
+            amd_msg(b"mount options too long");
+            return Flow::Abort;
+        }
+        Flow::Continue
+    }
+}
+
+/// `sscanf(s, "%lu", &v)` succeeding: an optional sign and decimal digits,
+/// `strtoul()`'s wrap for a minus and saturation on overflow.
+fn sscanf_lu(s: &[u8]) -> Option<u64> {
+    let (neg, digits) = match s.first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let n = digits.iter().take_while(|c| c.is_ascii_digit()).count();
+    if n == 0 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &c in &digits[..n] {
+        match v.checked_mul(10).and_then(|v| v.checked_add(u64::from(c - b'0'))) {
+            Some(x) => v = x,
+            None => return Some(u64::MAX),
         }
     }
+    Some(if neg { v.wrapping_neg() } else { v })
 }
 
 impl Grammar for Parse<'_> {
@@ -626,11 +682,11 @@ impl Grammar for Parse<'_> {
             2 => self.opts = [0; MAX_OPTS_LEN],
             6 | 7 => return self.location(),
             8 => {
-                self.entry.flags |= AMD_ENTRY_CUT;
+                self.entry.entry_flags |= AMD_ENTRY_CUT;
                 return self.location();
             }
-            10 => self.entry.flags |= AMD_DEFAULTS_MERGE,
-            11 => self.entry.flags |= AMD_DEFAULTS_RESET,
+            10 => self.entry.entry_flags |= AMD_DEFAULTS_MERGE,
+            11 => self.entry.entry_flags |= AMD_DEFAULTS_RESET,
             17 => {
                 amd_notify(&s(1));
                 return Flow::Abort;
@@ -710,8 +766,7 @@ impl Grammar for Parse<'_> {
                     return Flow::Abort;
                 }
             }
-            36 => self.last_option(&s(1)),
-            37 | 38 => self.prepend_opt(&s(1)),
+            36..=38 => return self.option(&s(1)),
             _ => {}
         }
         Flow::Continue
@@ -745,7 +800,12 @@ pub fn amd_parse_list(ap: &AutofsPoint, buffer: &[u8], list: &mut Vec<AmdEntry>,
     st.input = LineInput { line, pos: 0, lim };
     let mut p = Parse {
         st,
-        entry: AmdEntry { cache_opts: AMD_CACHE_OPTION_NONE, ..AmdEntry::default() },
+        entry: AmdEntry {
+            cache_opts: AMD_CACHE_OPTION_NONE,
+            flags: AMD_MOUNT_OPT_UNMOUNT,
+            utimeout: u32::MAX,
+            ..AmdEntry::default()
+        },
         entries: list,
         logopt: ap.logopt(),
         psv: sv,

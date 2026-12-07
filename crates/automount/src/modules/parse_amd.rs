@@ -22,7 +22,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::daemon::automount::rmdir_path;
 use crate::daemon::lookup;
 use crate::daemon::master::{self, AutofsPoint, MapSource, cstr_or_null};
 use crate::daemon::module::{self, MountMod, ParseMod};
@@ -32,6 +31,7 @@ use crate::daemon::state;
 use crate::libautofs::args::Argv;
 use crate::libautofs::cstr;
 use crate::libautofs::defaults::{self, CONF_AUTOFS_USE_LOFS, CONF_DOMAIN_STRIP, CONF_NORMALIZE_HOSTNAMES};
+use crate::libautofs::dev_ioctl;
 use crate::libautofs::macros::{self, Table};
 use crate::libautofs::mounts::{self, MNTS_INDIRECT, MNTS_MOUNTED, MNTS_REAL};
 use crate::libautofs::parse_subs::{self, *};
@@ -418,7 +418,8 @@ fn update_with_defaults(defaults: &AmdEntry, entry: &mut AmdEntry, sv: &Table) {
         if deftype != AMD_MOUNT_TYPE_NONE {
             entry.flags |= deftype;
         } else {
-            entry.flags = AMD_MOUNT_TYPE_NFS;
+            let per_mnt_flags = entry.flags & AMD_MOUNT_OPT_MASK;
+            entry.flags = AMD_MOUNT_TYPE_NFS | per_mnt_flags;
             entry.ty = Some(b"nfs".to_vec());
         }
     }
@@ -459,8 +460,7 @@ fn update_with_defaults(defaults: &AmdEntry, entry: &mut AmdEntry, sv: &Table) {
         entry.remopts = if defaults.remopts.is_some() { defaults.remopts.clone() } else { findvar(b"remopts", 7) };
     }
     if entry.sublink.is_none() {
-        // QUIRK: looked up with a length of 2.
-        entry.sublink = if defaults.sublink.is_some() { defaults.sublink.clone() } else { findvar(b"sublink", 2) };
+        entry.sublink = if defaults.sublink.is_some() { defaults.sublink.clone() } else { findvar(b"sublink", 7) };
     }
 }
 
@@ -714,7 +714,7 @@ fn do_link_mount(ap: &Arc<AutofsPoint>, name: &[u8], entry: &AmdEntry, flags: u6
     }
     error!(logopt, "do_link_mount", "parse(amd): failed to symlink {} to {}", s(&entry.path), target);
     if entry.sublink.is_some() {
-        mounts::umount_amd_ext_mount(ap, &s(&entry.fs));
+        mounts::umount_amd_ext_mount(ap, &s(&entry.fs), true);
     }
     ret
 }
@@ -743,8 +743,10 @@ fn do_generic_mount(ap: &Arc<AutofsPoint>, name: &[u8], entry: &AmdEntry, target
         }
         umount = true;
     }
-    if umount && !mounts::ext_mount_add(&fs, entry.umount.as_deref()) {
-        mounts::umount_ent(ap.logopt(), &fs);
+    if !mounts::ext_mount_add(&fs, entry.umount.as_deref()) {
+        if umount {
+            mounts::umount_amd_ext_mount(ap, &fs, false);
+        }
         error!(ap.logopt(), "do_generic_mount", "parse(amd): error: could not add external mount {}", fs);
         return 1;
     }
@@ -783,8 +785,10 @@ fn do_nfs_mount(ap: &Arc<AutofsPoint>, name: &[u8], entry: &AmdEntry, flags: u64
         }
         umount = true;
     }
-    if umount && !mounts::ext_mount_add(&fs, entry.umount.as_deref()) {
-        mounts::umount_ent(logopt, &fs);
+    if !mounts::ext_mount_add(&fs, entry.umount.as_deref()) {
+        if umount {
+            mounts::umount_amd_ext_mount(ap, &fs, false);
+        }
         error!(logopt, "do_nfs_mount", "parse(amd): error: could not add external mount {}", fs);
         return 1;
     }
@@ -809,68 +813,46 @@ fn do_nfsl_mount(ap: &Arc<AutofsPoint>, name: &[u8], entry: &AmdEntry, sv: &Tabl
     do_link_mount(ap, name, entry, flags)
 }
 
-/// `do_program_mount()`: run `mount` (which mounts at `fs`), then link to it.
-fn do_program_mount(ap: &Arc<AutofsPoint>, entry: &AmdEntry, name: &[u8]) -> i32 {
+/// `do_program_mount()`: run `mount` (which mounts at `fs`) unless something
+/// is mounted there already, then link to it.
+fn do_program_mount(ap: &Arc<AutofsPoint>, entry: &AmdEntry, name: &[u8], flags: u64) -> i32 {
     let logopt = ap.logopt();
     let ty = s(&entry.ty);
     let fs = s(&entry.fs);
-    let Some((prog, argv)) = construct_argv(&s(&entry.mount)) else {
-        error!(logopt, "do_program_mount", "parse(amd): {}: error creating mount arguments", ty);
-        return 1;
-    };
-    let mut rv: i32;
-    if mounts::ext_mount_inuse(&fs) != 0 {
-        rv = 0;
-        mounts::ext_mount_add(&fs, entry.umount.as_deref());
+    if mounts::is_mounted(&fs, MNTS_REAL) {
+        if !mounts::ext_mount_add(&fs, entry.umount.as_deref()) {
+            error!(logopt, "do_program_mount", "parse(amd): error: could not add external mount {}", fs);
+            return 1;
+        }
     } else {
-        rv = 0;
-        let mut fail = false;
-        if let Err(e) = lookup::mkdir_path(&fs, MP_MODE) {
-            rv = -1;
-            if e != libc::EEXIST {
-                error!(
-                    logopt,
-                    "do_program_mount",
-                    "parse(amd): {}: mkdir_path {} failed: {}",
-                    ty,
-                    fs,
-                    sys::strerror(e)
-                );
-                fail = true;
+        let Some((prog, argv)) = construct_argv(&s(&entry.mount)) else {
+            error!(logopt, "do_program_mount", "parse(amd): {}: error creating mount arguments", ty);
+            return 1;
+        };
+        if let Err(e) = lookup::mkdir_path(&fs, MP_MODE)
+            && e != libc::EEXIST
+        {
+            error!(logopt, "do_program_mount", "parse(amd): {}: mkdir_path {} failed: {}", ty, fs, sys::strerror(e));
+            return -1;
+        }
+        let rv = spawn::spawnv(logopt, &prog, &argv);
+        let mut mounted = false;
+        if libc::WIFEXITED(rv) && libc::WEXITSTATUS(rv) == 0 {
+            if mounts::ext_mount_add(&fs, entry.umount.as_deref()) {
+                debug!(logopt, "do_program_mount", "parse(amd): {}: mounted {}", ty, fs);
+                mounted = true;
+            } else {
+                mounts::umount_amd_ext_mount(ap, &fs, false);
             }
         }
-        if fail {
+        if !mounted {
+            error!(logopt, "do_program_mount", "parse(amd): {}: failed to mount using {}", ty, s(&entry.mount));
             return rv;
         }
-        rv = spawn::spawnv(logopt, &prog, &argv);
-        let ok = libc::WIFEXITED(rv) && libc::WEXITSTATUS(rv) == 0;
-        if ok && mounts::ext_mount_add(&fs, entry.umount.as_deref()) {
-            debug!(logopt, "do_program_mount", "parse(amd): {}: mounted {}", ty, fs);
-            rv = 0;
-        } else {
-            if ok {
-                mounts::umount_ent(logopt, &fs);
-            }
-            if mounts::ext_mount_inuse(&fs) == 0 {
-                let dev = ap.lock().dev;
-                rmdir_path(ap, &fs, dev);
-            }
-            error!(logopt, "do_program_mount", "parse(amd): {}: failed to mount using {}", ty, s(&entry.mount));
-        }
     }
-    if rv != 0 {
-        return rv;
-    }
-    rv = do_link_mount(ap, name, entry, 0);
-    if rv == 0 {
-        return 0;
-    }
-    if mounts::umount_amd_ext_mount(ap, &fs) != 0 {
-        if mounts::ext_mount_inuse(&fs) == 0 {
-            let dev = ap.lock().dev;
-            rmdir_path(ap, &fs, dev);
-        }
-        debug!(logopt, "do_program_mount", "parse(amd): {}: failed to umount external mount at {}", ty, fs);
+    let rv = do_link_mount(ap, name, entry, flags);
+    if rv != 0 && mounts::umount_amd_ext_mount(ap, &fs, true) == 0 {
+        debug!(logopt, "do_program_mount", "parse(amd): {}: failed to cleanup external mount at {}", ty, fs);
     }
     rv
 }
@@ -1075,7 +1057,7 @@ fn amd_mount(
 ) -> i32 {
     let logopt = ap.logopt();
     let fstype = entry.flags & AMD_MOUNT_TYPE_MASK;
-    match fstype {
+    let ret = match fstype {
         AMD_MOUNT_TYPE_AUTO => {
             if !validate_auto_options(logopt, entry) {
                 return 1;
@@ -1133,12 +1115,45 @@ fn amd_mount(
             if !validate_program_options(logopt, entry) {
                 return 1;
             }
-            do_program_mount(ap, entry, name)
+            do_program_mount(ap, entry, name, flags)
         }
         _ => {
             info!(logopt, "parse(amd): unknown file system type {}", format!("{fstype:x}"));
             1
         }
+    };
+    if ret == 0 {
+        set_per_mount_timeout(ap, name, entry);
+    }
+    ret
+}
+
+/// The end of `amd_mount()`: a successful mount's `nounmount` or `utimeout`
+/// becomes its own expire timeout; without either it's reset.
+fn set_per_mount_timeout(ap: &Arc<AutofsPoint>, name: &[u8], entry: &AmdEntry) {
+    let logopt = ap.logopt();
+    let per_mnt_flags = entry.flags & AMD_MOUNT_OPT_MASK;
+    let ioctlfd = ap.lock().ioctlfd;
+    if per_mnt_flags == 0 {
+        dev_ioctl::timeout_path(logopt, ioctlfd, name, -1);
+        return;
+    }
+    if name.contains(&b'/') {
+        warn!(logopt, "path component seperator not valid here");
+        return;
+    }
+    if per_mnt_flags & AMD_MOUNT_OPT_NOUNMOUNT != 0 {
+        if entry.utimeout != 0 {
+            warn!(logopt, "non-zero timeout set, possible conflicting options");
+        }
+        info!(logopt, "set amd per-mount expire timeout to 0 for {}", s(&entry.path));
+        dev_ioctl::timeout_path(logopt, ioctlfd, name, 0);
+    } else if per_mnt_flags & AMD_MOUNT_OPT_UTIMEOUT != 0 {
+        if entry.utimeout == 0 {
+            warn!(logopt, "zero timeout set, possible conflicting options");
+        }
+        info!(logopt, "set amd per-mount expire timeout to {} for {}", entry.utimeout as i32, s(&entry.path));
+        dev_ioctl::timeout_path(logopt, ioctlfd, name, i64::from(entry.utimeout));
     }
 }
 
@@ -1197,10 +1212,17 @@ fn dup_defaults_entry(defaults: &AmdEntry) -> AmdEntry {
     let ne = |v: &Option<Vec<u8>>| v.clone().filter(|x| !x.is_empty());
     AmdEntry {
         flags: defaults.flags,
+        cache_opts: defaults.cache_opts,
+        utimeout: defaults.utimeout,
+        entry_flags: defaults.entry_flags,
+        path: defaults.path.clone(),
         ty: defaults.ty.clone(),
         map_type: defaults.map_type.clone(),
         pref: defaults.pref.clone(),
         fs: defaults.fs.clone(),
+        sublink: defaults.sublink.clone(),
+        mount: defaults.mount.clone(),
+        umount: defaults.umount.clone(),
         rfs: ne(&defaults.rfs),
         rhost: ne(&defaults.rhost),
         dev: ne(&defaults.dev),
@@ -1246,10 +1268,10 @@ fn select_default_entry(ap: &Arc<AutofsPoint>, mut entries: Vec<AmdEntry>, sv: &
     let mut entry_default: Option<AmdEntry> = None;
     let mut defaults_entry: Option<AmdEntry> = None;
     for this in entries {
-        if this.flags & AMD_DEFAULTS_MERGE != 0 {
+        if this.entry_flags & AMD_DEFAULTS_MERGE != 0 {
             entry_default = Some(this);
             continue;
-        } else if this.flags & AMD_DEFAULTS_RESET != 0 {
+        } else if this.entry_flags & AMD_DEFAULTS_RESET != 0 {
             // QUIRK: dup_defaults_entry(defaults_entry), which is NULL here.
             match &defaults_entry {
                 None => sys::die_by_signal(libc::SIGSEGV),
@@ -1366,12 +1388,12 @@ impl ParseAmd {
         let mut at_least_one = false;
         let mut rv = 1;
         for mut this in entries {
-            if this.flags & AMD_DEFAULTS_MERGE != 0 {
+            if this.entry_flags & AMD_DEFAULTS_MERGE != 0 {
                 cur_defaults = this;
                 update_with_defaults(&defaults_entry, &mut cur_defaults, &sv);
                 debug!(logopt, "parse_mount", "merged /defaults entry with defaults");
                 continue;
-            } else if this.flags & AMD_DEFAULTS_RESET != 0 {
+            } else if this.entry_flags & AMD_DEFAULTS_RESET != 0 {
                 if let (Some(nd), Some(nsv)) = setup_defaults(ap, name, source) {
                     defaults_entry = nd;
                     sv = nsv;
@@ -1381,7 +1403,7 @@ impl ParseAmd {
             }
             debug!(logopt, "parse_mount", "expand defaults entry");
             expand_entry(ap, &mut cur_defaults, flags, &mut sv);
-            if this.flags & AMD_ENTRY_CUT != 0 && at_least_one {
+            if this.entry_flags & AMD_ENTRY_CUT != 0 && at_least_one {
                 info!(logopt, "parse(amd): at least one entry tried before cut selector, not continuing");
                 break;
             }

@@ -324,10 +324,11 @@ fn amd_syntax() {
 
 #[test]
 fn amd_long_opts_overflow() {
-    // An opts list over 1023 bytes overflows prepend_opt()'s buffer.
+    // An opts list over 1023 bytes doesn't fit prepend_opt()'s buffer: "mount
+    // options too long" (autofs 5.1.9 overflowed it).
     let opts = (0..300).map(|i| format!("o{i}")).collect::<Vec<_>>().join(",");
     check_drv(amd("amd_long_opts", &format!("k opts:={opts};type:=link;fs:=/o\n"), &["k"]));
-    // So does one option of 1024 bytes or more.
+    // Nor does one option of 1024 bytes or more.
     let one = format!("o{}", "x".repeat(1100));
     check_drv(amd("amd_long_opt", &format!("k opts:={one};type:=link;fs:=/o\n"), &["k"]));
 }
@@ -400,7 +401,8 @@ fn amd_merge_options() {
 
 #[test]
 fn amd_merge_overflow() {
-    // merge_options()'s running length is reset, so a long result overflows.
+    // A long merged list is refused (autofs 5.1.9 reset merge_options()'s
+    // running length, and the result overflowed).
     let a: String = (0..30).map(|i| format!("opta{i:02}")).collect::<Vec<_>>().join(",");
     let b: String = (0..15).map(|i| format!("addb{i:02}")).collect::<Vec<_>>().join(",");
     check_drv(amd("amd_merge_overflow", &format!("k type:=link;fs:=/o;opts:={a};addopts:={b}\n"), &["k"]));
@@ -409,6 +411,42 @@ fn amd_merge_overflow() {
     check_drv(amd("amd_merge_fits", &format!("k type:=link;fs:=/o;opts:=opta,optb;addopts:={c}\n"), &["k"]));
     let o = "o".repeat(300);
     check_drv(amd("amd_merge_long_opt1", &format!("k type:=link;fs:=/o;opts:={o},xx;addopts:=zz\n"), &["k"]));
+    // One name=value option of exactly 256 bytes passes the length checks,
+    // and its "," still overruns the 257-byte result (_FORTIFY_SOURCE).
+    let v = format!("ab={}", "x".repeat(253));
+    check_drv(amd("amd_merge_edge", &format!("k type:=link;fs:=/o;opts:={v};addopts:=zz\n"), &["k"]));
+    let w = format!("ab={}", "x".repeat(252));
+    check_drv(amd("amd_merge_edge_fits", &format!("k type:=link;fs:=/o;opts:={w};addopts:=zz\n"), &["k"]));
+}
+
+#[test]
+fn amd_per_mount_options() {
+    // autofs 5.2.0's umount, nounmount and utimeout: per-mount expire timeouts
+    // set after the mount (the driver has no kernel protocol, so the call is
+    // refused), the options autofs ignores, and a second location, which
+    // starts with no per-mount flags.
+    check_drv(amd(
+        "amd_per_mount",
+        "u1 type:=link;fs:=/a;opts:=utimeout=30\n\
+         u2 type:=link;fs:=/a;opts:=nounmount\n\
+         u3 type:=link;fs:=/a;opts:=nounmount,utimeout=5\n\
+         u4 type:=link;fs:=/a;opts:=utimeout=0\n\
+         u5 type:=link;fs:=/a;opts:=nounmount,umount,ro\n\
+         u6 type:=link;fs:=/a;opts:=utimeout=-5\n\
+         u7 type:=link;fs:=/a;opts:=utimeout=abc,rw\n\
+         u8 type:=link;fs:=/a;opts:=ping=3,retry=2,public,softlookup,xlatecookie,fullybrowsable,ro\n\
+         u9 type:=link;fs:=/nope/x;opts:=ro || type:=link;fs:=/a;opts:=nounmount\n\
+         u10 type:=auto;fs:=amd.a;opts:=utimeout=30,nounmount\n\
+         u11 opts:=nounmount;type:=auto;fs:=amd.a\n\
+         u12 opts:=utimeout=99999999999;type:=link;fs:=/a\n",
+        &["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11", "u12"],
+    ));
+    // In /defaults, and through a "-" reset.
+    check_drv(amd(
+        "amd_per_mount_defaults",
+        "/defaults type:=link;fs:=/a;opts:=nounmount\nk\nr -opts:=utimeout=7 - type:=link;fs:=/b\n",
+        &["k", "r"],
+    ));
 }
 
 #[test]

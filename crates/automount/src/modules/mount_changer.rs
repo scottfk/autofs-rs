@@ -46,7 +46,7 @@ fn swap_cd(device: &[u8], slot_name: &[u8]) -> i32 {
     let fd = sys::open_flags(device, libc::O_RDONLY | libc::O_NONBLOCK);
     if fd < 0 {
         let e = sys::errno();
-        logerr!("open_fd", "102", "failed to open file: {}", sys::strerror(e));
+        logerr!("open_fd", "97", "failed to open file: {}", sys::strerror(e));
         sys::set_errno(e);
         logerr!("swapCD", "151", "mount(changer): Opening device {} failed : {}", device, sys::strerror(sys::errno()));
         return 1;

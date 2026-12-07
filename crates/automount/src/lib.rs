@@ -1,4 +1,4 @@
-//! autofs-rs: a drop-in port of the Linux automounter, autofs 5.1.9. The
+//! autofs-rs: a drop-in port of the Linux automounter, autofs 5.2.0. The
 //! `automount` binary is `daemon::automount::main()`; the test driver
 //! (`automount-drv`) uses the same code.
 //!

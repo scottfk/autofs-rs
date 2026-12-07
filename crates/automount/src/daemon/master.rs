@@ -1146,7 +1146,7 @@ pub fn master_notify_state_change(master: &Arc<Master>, sig: i32) {
                     }
                 }
                 libc::SIGUSR1 => {
-                    c_assert!(st == ST_READY, "master.c", "1318", "ap->state == ST_READY");
+                    c_assert!(st == ST_READY, "master.c", "1385", "ap->state == ST_READY");
                     next = ST_PRUNE;
                     state::st_add_task_locked(&ap, next);
                 }

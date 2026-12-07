@@ -1,6 +1,6 @@
 # Upstream quirks, kept on purpose
 
-autofs-rs reproduces autofs **5.1.9** (with Gentoo's c99 patch, libtirpc 1.3.7 and glibc),
+autofs-rs reproduces autofs **5.2.0** (libtirpc 1.3.7 and glibc),
 as Gentoo builds it, exactly, including behavior that looks like a bug. Each item here is
 marked `QUIRK` in the source, or described where the code follows C step by step. Fixing
 one is a deliberate, separate change (ideally upstream as well), not something to slip
@@ -54,7 +54,6 @@ The last section lists where the port can't or doesn't follow C, and why.
 | medium | A `multi` entry whose format is `hesiod` frees the parsed path twice (in the action, then in `master_parse_entry()`): glibc stops with "free(): double free detected in tcache 2" and `SIGABRT`. | `State::local_free_vars` | `dump_master_multi_hesiod_crash` |
 | medium | `-hosts` or `-null` in a `multi` map list makes `append_argv()` read through a NULL vector: `SIGSEGV`. | `Parse::add_multi_mapstr` | `dump_master_lines` (`/q multi -hosts`) |
 | low | A map name, type or option of 2048 bytes or more, or a `multi`/map type that doesn't fit the scanner's 1024-byte buffer, trips `_FORTIFY_SOURCE` ("*** buffer overflow detected ***", `SIGABRT`). | `Val::set`, the `{MULTI}`/`{MTYPE}` actions | - |
-| low | `--dumpmaps TYPE NAME MASTER` ignores `MASTER`: both branches of the test create the master list with the default name. | `automount::main` | - |
 | low | The old-style `type:name` test for `sss` uses `\|\|` where the others use `&&`, so any master map name with `,` or `:` as its fourth character is read as `source:name`. | `lookup::lookup_nss_read_master` | - |
 | low | An included map (`+name` in a map) is read, and then so are the maps included before it in the same map (C walks the instance list from the new instance onward). They're already cached, so only `--debug` and `--verbose` output shows it. | `lookup::lookup_nss_read_map` | `dump_map_include` |
 
@@ -81,7 +80,6 @@ The last section lists where the port can't or doesn't follow C, and why.
 
 | Severity | Quirk | Where | Test |
 |---|---|---|---|
-| medium | A request from a uid with no passwd entry keeps the previous request's user variables (`$USER`, `$HOME`, `$UID`...): `set_tsd_user_vars()` gives up without replacing them. | `mounts::set_tsd_user_vars` | `lookup_users` |
 | low | Colons after a `:/` become slashes in the expanded entry, including colons that came from macros (`$UID:$GID` in a location). | `parse_sun::expandsunent` | `lookup_users`, `lookup_sun_no_slashify` |
 | low | `sun_mount()` passes `nobrowse`, `browse` and `timeout=` on only for `fstype=autofs`, drops `bg` and `nofg` silently, and adds the map's `-D` macros to an autofs mount's options. | `ParseSun::sun_mount` | `lookup_sun_entries` |
 | low | A program map's child changes to the mount point directory before running the program; when that fails (the directory doesn't exist yet) its warning goes to the program's stderr and comes back as a `>> ` line. | `LookupProgram::lookup_one` | `lookup_program` |
@@ -105,16 +103,16 @@ The last section lists where the port can't or doesn't follow C, and why.
 | medium | With `selectors_in_defaults`, a `-` location in `/defaults` copies a defaults entry that is still NULL: `SIGSEGV`. | `parse_amd::select_default_entry` | `amd_defaults_reset_crash` |
 | low | `sel!=` with no value is an equality test. | `Parse::action` (rule 21) | `amd_selectors` |
 | low | `cache:=` is tested the wrong way round (`strncmp()` without `!`): anything but `inc...` is `inc`, and `inc...` is `all`. | `Parse::match_cache_option` | (the cache option is used by the daemon, phase 3) |
-| low | A location with no file system type gets `nfs` by assignment, clearing its other flags (the `\|\|` cut, once it has been checked). | `parse_amd::update_with_defaults` | - |
-| low | `sublink` is never taken from the variables (it's looked up with a length of 2, `su`), and an expanded `umount` is added to them as `umoun`. | `update_with_defaults`, `expand_entry` | - |
+| low | An expanded `umount` is added to the variables as `umoun`. | `expand_entry` | - |
 | low | Without `selectors_in_defaults`, a `/defaults` entry of more than one location is ignored in favor of the internal `opts:=rw,defaults`. | `parse_amd::select_default_entry` | `amd_defaults_selectors_off` |
 | low | `nfsl` links only when `${host}` and `${hostd}` both equal `rhost` (`strcasecmp() \|\| strcasecmp()`), so with a domain it always mounts over NFS. | `parse_amd::do_nfsl_mount` | `amd_nfsl_domain` |
-| low | An opts list, or one option, of 1024 bytes or more trips `_FORTIFY_SOURCE` in `prepend_opt()`; `merge_options()` resets its running length for most options (`resultlen =+ ...`), so a merged list over 256 bytes trips it too, as does a first list of 257 bytes or more. | `Parse::prepend_opt`, `parse_subs::merge_options` | `amd_long_opts_overflow`, `amd_merge_overflow` |
+| low | `merge_options()` checks that an option fits its 257-byte result without the `,` that follows it, so a `name=value` option of exactly 256 bytes trips `_FORTIFY_SOURCE`. | `parse_subs::merge_options` | `amd_merge_overflow` (`amd_merge_edge`) |
+| low | Only the first location of an entry starts with amd's default `unmount` flag and an unset `utimeout`; the grammar clears both after each location, so a mount from a later location (after `\|\|`) resets its per-mount expire timeout. | `Parse::add_location`, `parse_amd::set_per_mount_timeout` | `amd_per_mount_options` (`u9`) |
+| low | Without `/dev/autofs`, a per-mount expire timeout (`nounmount`, `utimeout=`, or the reset after any other amd mount) is set with the legacy ioctl, which ignores the path: it becomes the whole autofs mount's timeout. | `dev_ioctl::timeout_path` | - |
 | low | A file map that changed since it was read is searched again for each key, and a `prefix*` key matches without the `/` before the `*` (`ab*` matches `a/q`). | `LookupFile::match_key` | `amd_keys_reread` |
 | low | An amd program map's answer shorter than the key it should repeat is read past its end, into what the previous answer (the `/defaults` one) left in the buffer. | `lookup_program::skip_key` | `amd_program_map` (`short`) |
 | low | A network named in `/etc/networks` (`wire(loopback)`) has its number byte-swapped (`ntohl()` of a number already in host order) before it's looked up. | `parse_subs::get_network_number` | `amd_selectors` (`innet3`) |
 | low | A program's words are split at every space, and a closing quote ends a word, so two spaces, or a space after a quoted word, make an empty argument. | `parse_subs::construct_argv` | `amd_program_mounts` (`quoted`) |
-| low | `rmdir_path()` unlinks a symbolic link that's the last component and still fails. | `automount::rmdir_path` | - |
 
 ## The daemon (daemon/automount.c, daemon/state.c, daemon/indirect.c, daemon/direct.c, daemon/flag.c, lib/mounts.c, modules/mount_*.c, modules/parse_sun.c)
 
@@ -127,7 +125,7 @@ The last section lists where the port can't or doesn't follow C, and why.
 | low | A location without `:/` (`:tmpfs`) in a multi-mount entry that has one later (`/a/b :/etc/autofs`) swallows the rest of the entry: `chunklen()` skips blanks while it still expects a colon followed by `/`. | `parse_subs::chunklen` | `daemon_multi_indirect` |
 | low | At a forced shutdown, a direct or offset trigger that `askumount()` reports busy is detached without the "forcing umount" message: the path after the busy check reuses the 0 from `askumount()`. | `direct::do_umount_autofs_direct`, `direct::umount_autofs_offset` | - |
 | low | The duplicate offset message is spelled "duplcate offset detected". | `cache::update_offset` | `daemon_multi_indirect` (`dup`) |
-| low | autofs's `assert()` only logs (`state.c:578: assertion failed: ...`) and carries on: a submount told to shut down while it's still pruning gets there, and goes on to shut down. | `state::start_expire`, `c_assert!` | `daemon_submount_prune_and_hup` |
+| low | autofs's `assert()` only logs (`state.c:583: assertion failed: ...`) and carries on: a submount told to shut down while it's still pruning gets there, and goes on to shut down. | `state::start_expire`, `c_assert!` | `daemon_submount_prune_and_hup` |
 | low | A `-fstype=autofs` entry whose map is a bare path (`/etc/autofs/auto.sub`) is a multi-mount entry (its location starts with `/`), so the submount isn't made; `:/path` and `file:/path` work. | `parse_sun::check_is_multi` | `daemon_submount_basic` (comment) |
 | low | `afs` entries fail on current kernels: the kernel has already made the key's directory, so the module's `symlink()` gets `EEXIST`. | `mount_afs` | `daemon_mount_modules` |
 | low | With several mounts, the order in which they shut down, reload or expire is a race between threads (and between `stderr` writes, which can run two messages together); C's own log order varies from run to run. | `state::st_queue_handler` | `daemon_two_mounts_and_null`, `daemon_hup_reload` (compared unordered) |
@@ -163,6 +161,14 @@ The last section lists where the port can't or doesn't follow C, and why.
 | low | `-V` lists `LIBXML2_WORKAROUND`, which `config.h` defines even without LDAP. | `automount::show_build_info` | `opt_version` |
 | low | Opening the `sun` parser (for any map) opens the NFS and bind mount modules, and the bind module checks that bind mounts work by mounting one `/tmp/autoXXXXXX` directory on another, even for `--dumpmaps`. | `mount_bind::mount_init` | every dump case (`cmds`) |
 
+## CIFS mounts (modules/mount_cifs.c)
+
+| Severity | Quirk | Where | Test |
+|---|---|---|---|
+| medium | The Kerberos check is the wrong way round: with `sec=krb5` (or `sec=krb5i`) and `cruid=`, a key whose map entry is found fails with "failed to locate map entry for mount" and leaves the map cache read locked, so the lookup hangs at the cache's next write lock; a key without one passes NULL to `cache_disable_negative()` and kills the daemon (`SIGSEGV`). | `mount_cifs` | - (C hangs) |
+| low | An empty option (after a trailing `,`, or `, ,`) compares equal to `sec=krb5` (`_strncmp()` with a length of 0), so it counts as Kerberos and needs `cruid=`. | `mount_cifs::tidy_options` | `lookup_cifs` |
+| low | Blanks after a CIFS option are never skipped: the loop that should step back over them tests the `,` (or NUL) it stopped at. | `mount_cifs::tidy_options` | - |
+
 ## Where the port differs
 
 | What | Why |
@@ -178,6 +184,7 @@ The last section lists where the port can't or doesn't follow C, and why.
 | libnsl's list of bindings isn't kept: only `yp_bind()` adds to it, and autofs never calls that, so in C every call binds afresh too. | Nothing to keep. |
 | An autofs point's pipe and ioctl descriptors start as 0: C `malloc()`s the structure and only sets them when it opens the pipe, so with `-U` they're whatever the memory held (0 on a fresh heap). | Uninitialized memory. |
 | Restarting over a mounted multi-mount in a direct map reconnects to it. C deadlocks there: `mount_autofs_direct()` holds the map cache's read lock while it reconnects each trigger, and re-reading the multi-mount entry takes the same cache's write lock (`cache_writelock()` in the same thread), so the daemon hangs at startup. | An upstream self-deadlock; the port's cache locks are only held briefly. Not compared (`daemon_restart_direct` leaves the multi-mount unmounted). |
+| The map cache read lock that `mount_cifs` leaks (see CIFS mounts) only blocks the thread that leaked it, at its next write lock; in C it also blocks every other thread that takes that cache's write lock. | Modeling a leaked lock would hang unrelated tests; the port's cache locks are only held briefly. |
 | "error 0x%d getting portmap client" and "error 0x%d getting service port" have no argument for their `%d`, so C prints whatever a register held; the port prints the status. | Undefined behavior. |
 | A bracketed host (`[addr]:/path`) that's neither numeric nor found makes C `free()` a pointer one byte into its copy of the name, and glibc aborts; the port logs the failed lookup and goes on to the next host. | An invalid `free()`. |
 | When a host name can't be looked up and there's no address, C goes on to call through a NULL client (`rpc_portmap_getport()`, `rpc_ping_proto()`: `create_client()` returns `getaddrinfo()`'s positive error, which the callers take for success); the port fails the call (`-EIO`). | A NULL pointer call. |
