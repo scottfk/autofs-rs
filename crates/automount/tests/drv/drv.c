@@ -2,6 +2,7 @@
  * drv.c - test driver: read the master map and the maps as the daemon does, then look keys up
  *
  * 20261127 - Created by Claude (claude.ai, Anthropic) - scottfk
+ * 20261207 - autofs 5.2.0's master API: master_new() sets master_list, master_find_mapent(path) - Claude - scottfk
  *
  * Linked with the reference build's daemon objects (automount.o with its
  * main() renamed) and libautofs.so, so every call is the reference's own.
@@ -57,7 +58,10 @@ int main(int argc, char **argv)
 		flags |= DAEMON_FLAGS_GHOST;
 	macro_init();
 	pthread_key_create(&key_thread_stdenv_vars, tsv_destroy);
-	master_list = master_new(NULL, defaults_get_timeout(), flags);
+	if (master_new(NULL, defaults_get_timeout(), flags)) {
+		printf("drv: failed to create master list\n");
+		return 1;
+	}
 	log_to_stderr();
 	master_init_scan();
 	master_list->nc = cache_init_null_cache(master_list);
@@ -76,7 +80,7 @@ int main(int argc, char **argv)
 	}
 	fflush(stdout);
 	for (; i + 3 < argc; i += 4) {
-		struct master_mapent *entry = master_find_mapent(master_list, argv[i]);
+		struct master_mapent *entry = master_find_mapent(argv[i]);
 		int ret;
 
 		if (!entry) {

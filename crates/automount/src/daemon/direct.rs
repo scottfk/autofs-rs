@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::daemon::automount::{self, DO_FORCE_UNLINK, MP_MODE, UNLINK_AND_EXIT};
 use crate::daemon::lookup;
-use crate::daemon::master::{self, AutofsPoint, MOUNT_FLAG_DIR_CREATED, MOUNT_FLAG_REMOUNT};
+use crate::daemon::master::{self, AutofsPoint, MOUNT_FLAG_DIR_CREATED, MOUNT_FLAG_OFFSET_MOUNTED, MOUNT_FLAG_REMOUNT};
 use crate::daemon::state::{self, ExpireCleanup, Handshake, ST_EXPIRE, ST_PRUNE, ST_READMAP, ST_SHUTDOWN_FORCE};
 use crate::libautofs::alarm;
 use crate::libautofs::cache::{Cache, Mapent};
@@ -97,7 +97,6 @@ pub fn do_umount_autofs_direct(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
         opened = true;
         fd
     };
-    let mut force = false;
     match dev_ioctl::askumount(logopt, ioctlfd) {
         Err(_) => {
             error!(logopt, "do_umount_autofs_direct", "ioctl failed: {}", sys::strerror(sys::errno()));
@@ -116,63 +115,69 @@ pub fn do_umount_autofs_direct(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
             }
             me_set(mc, id, |e| e.ioctlfd = -1);
             dev_ioctl::close(ioctlfd);
-            force = true;
+            return finish_umount(ap, &key, flags, -1);
         }
         Ok(_) => {
             me_set(mc, id, |e| e.ioctlfd = -1);
             dev_ioctl::close(ioctlfd);
         }
     }
-    let mut rv = 0;
-    if !force {
-        sys::sched_yield();
-        let mut retries = UMOUNT_RETRIES;
-        loop {
-            rv = sys::umount(&key);
-            if rv != -1 || retries == 0 {
-                break;
-            }
-            retries -= 1;
-            if sys::errno() != libc::EBUSY {
-                break;
-            }
-            sys::nanosleep_once(50_000_000);
-        }
-        if rv == -1 {
-            match sys::errno() {
-                libc::ENOENT | libc::EINVAL => {
-                    warn!(logopt, "mount point {} does not exist", key);
-                    return 0;
-                }
-                libc::EBUSY => {
-                    warn!(logopt, "mount point {} is in use", key);
-                    if st != ST_SHUTDOWN_FORCE {
-                        if st != ST_READMAP {
-                            set_direct_mount_tree_catatonic(ap, mc, id);
-                        }
-                        return 0;
-                    }
-                }
-                libc::ENOTDIR => {
-                    error!(logopt, "do_umount_autofs_direct", "mount point is not a directory");
-                    return 0;
-                }
-                _ => return 1,
-            }
-        }
-    }
-    // QUIRK: a busy trigger at a forced shutdown gets here with askumount()'s
-    // 0, so it's reported unmounted and left mounted.
+    sys::sched_yield();
+    do_umount_direct(ap, &key, flags)
+}
+
+/// `finish_umount()`: detach the trigger if the umount failed (`rv != 0`),
+/// and remove its directory if the daemon made it.
+fn finish_umount(ap: &AutofsPoint, key: &[u8], flags: u32, mut rv: i32) -> i32 {
+    let logopt = ap.logopt();
     if rv != 0 {
         info!(logopt, "forcing umount of direct mount {}", key);
-        rv = sys::umount2(&key, libc::MNT_DETACH);
+        rv = sys::umount2(key, libc::MNT_DETACH);
     } else {
         info!(logopt, "umounted direct mount {}", key);
     }
-    if rv == 0 && flags & MOUNT_FLAG_DIR_CREATED != 0 && sys::rmdir(&key) == -1 {
+    if rv == 0 && flags & MOUNT_FLAG_DIR_CREATED != 0 && sys::rmdir(key) == -1 {
         warn!(logopt, "failed to remove dir {}: {}", key, sys::strerror(sys::errno()));
     }
     rv
+}
+
+/// `do_umount_direct()`: unmount the trigger, retrying while it's busy. A
+/// busy one stays (and keeps working) unless the shutdown is forced.
+fn do_umount_direct(ap: &AutofsPoint, key: &[u8], flags: u32) -> i32 {
+    let logopt = ap.logopt();
+    let mut retries = UMOUNT_RETRIES;
+    let rv = loop {
+        let rv = sys::umount(key);
+        if rv != -1 || retries == 0 {
+            break rv;
+        }
+        retries -= 1;
+        if sys::errno() != libc::EBUSY {
+            break rv;
+        }
+        sys::nanosleep_once(50_000_000);
+    };
+    if rv == -1 {
+        match sys::errno() {
+            libc::ENOENT | libc::EINVAL => {
+                warn!(logopt, "mount point {} does not exist", key);
+                return 0;
+            }
+            libc::EBUSY => {
+                warn!(logopt, "mount point {} is in use", key);
+                if ap.lock().state != ST_SHUTDOWN_FORCE {
+                    return 0;
+                }
+            }
+            libc::ENOTDIR => {
+                error!(logopt, "do_umount_direct", "mount point is not a directory");
+                return 0;
+            }
+            _ => return 1,
+        }
+    }
+    finish_umount(ap, key, flags, rv)
 }
 
 /// The ids of a cache's primary entries, in `cache_enumerate()` order.
@@ -411,6 +416,7 @@ pub fn umount_autofs_offset(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
         // Not mounted: success, and try to recover.
         if !mounts::is_mounted(&key, MNTS_AUTOFS) {
             debug!(logopt, "umount_autofs_offset", "offset {} not mounted", key);
+            me_set(mc, id, |e| e.flags &= !MOUNT_FLAG_OFFSET_MOUNTED);
             return 0;
         }
         let fd = mounts::open_ioctlfd(logopt, &key, dev);
@@ -428,7 +434,7 @@ pub fn umount_autofs_offset(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
     if ioctlfd >= 0 {
         match dev_ioctl::askumount(logopt, ioctlfd) {
             Err(_) => {
-                logerr!("umount_autofs_offset", "558", "ioctl failed: {}", sys::strerror(sys::errno()));
+                logerr!("umount_autofs_offset", "565", "ioctl failed: {}", sys::strerror(sys::errno()));
                 if opened {
                     dev_ioctl::close(ioctlfd);
                 }
@@ -451,7 +457,8 @@ pub fn umount_autofs_offset(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
             }
         }
     }
-    // QUIRK: as for direct mounts, the forced path carries askumount()'s 0.
+    // QUIRK: the forced path carries askumount()'s 0 (fixed for direct
+    // mounts in 5.2.0, not for offsets).
     let mut rv = if force { 0 } else { 1 };
     if !force {
         sys::sched_yield();
@@ -493,6 +500,7 @@ pub fn umount_autofs_offset(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
     } else {
         info!(logopt, "umounted offset mount {}", key);
     }
+    me_set(mc, id, |e| e.flags &= !MOUNT_FLAG_OFFSET_MOUNTED);
     rv
 }
 
@@ -596,6 +604,7 @@ pub fn mount_autofs_offset(ap: &Arc<AutofsPoint>, mc: &Mc, id: u64) -> i32 {
     let rf = ap.lock().exp_runfreq;
     mounts::notify_mount_result(logopt, rf, &key, timeout, str_offset);
     dev_ioctl::close(fd);
+    me_set(mc, id, |e| e.flags |= MOUNT_FLAG_OFFSET_MOUNTED);
     debug!(logopt, "mount_autofs_offset", "mounted trigger {}", key);
     MOUNT_OFFSET_OK
 }
@@ -689,7 +698,8 @@ pub fn expire_proc_direct(ap: Arc<AutofsPoint>, how: u32, hs: &Handshake) {
 struct DPending {
     ap: Arc<AutofsPoint>,
     ioctlfd: i32,
-    mc: Mc,
+    /// `NULL` for an expire of a trigger whose map entry is gone.
+    mc: Option<Mc>,
     name: Vec<u8>,
     dev: u64,
     uid: u32,
@@ -713,16 +723,56 @@ fn do_expire_direct(mt: DPending, hs: Arc<Handshake>) {
     let status = automount::do_expire(ap, &mt.name[..len]);
     if status != 0 {
         dev_ioctl::send_fail(logopt, mt.ioctlfd, mt.wait_queue_token, -libc::ENOENT);
-    } else {
+        return;
+    }
+    if let Some(mc) = &mt.mc {
+        let found = {
+            let mut c = mc.lock();
+            c.lookup_distinct(&mt.name).map(|p| {
+                let e = c.get_mut(p);
+                e.ioctlfd = -1;
+                (e.id, e.age, e.flags)
+            })
+        };
+        // A map entry that's no longer valid with its trigger still mounted:
+        // detach the trigger (the umount has to finish before the kernel is
+        // told, and there's an ioctlfd open on it), delete the entry and
+        // remove the directory if the daemon made it.
+        if let Some((id, age, flags)) = found
+            && map_age_of(ap, mc) > age
+            && mounts::is_mounted(&mt.name, MNTS_AUTOFS)
+            && finish_umount(ap, &mt.name, flags, -1) == 0
         {
-            let mut c = mt.mc.lock();
-            if let Some(p) = c.lookup_distinct(&mt.name) {
-                c.get_mut(p).ioctlfd = -1;
+            let mut c = mc.lock();
+            if c.lookup_distinct(&mt.name).is_some_and(|p| c.get(p).id == id) {
+                c.delete(&mt.name);
             }
         }
-        dev_ioctl::send_ready(logopt, mt.ioctlfd, mt.wait_queue_token);
-        dev_ioctl::close(mt.ioctlfd);
     }
+    dev_ioctl::send_ready(logopt, mt.ioctlfd, mt.wait_queue_token);
+    dev_ioctl::close(mt.ioctlfd);
+}
+
+/// `me->mc->map->age`: the age of the map the cache belongs to.
+fn map_age_of(ap: &AutofsPoint, mc: &Mc) -> i64 {
+    for m in ap.entry().maps() {
+        let l = m.lock();
+        if l.mc.as_ref().is_some_and(|c| Arc::ptr_eq(c, mc)) {
+            return l.age;
+        }
+    }
+    0
+}
+
+/// `do_table_lookup_ino()`: the trigger behind a request whose map entry is
+/// gone (it's still mounted, since it sent the request).
+fn do_table_lookup_ino(ap: &AutofsPoint, dev: u64, ino: u64) -> Option<(Vec<u8>, i32)> {
+    let r = mounts::table_lookup_ino(ap.logopt(), dev, ino);
+    if r.is_none() {
+        // Fatal for the waiter, which hangs.
+        logerr!("do_table_lookup_ino", "1066", "can't find mount for ({},{})", dev, ino);
+    }
+    r
 }
 
 /// The map source caches to search for a packet's entry, with the entry.
@@ -750,33 +800,46 @@ pub fn handle_packet_expire_direct(ap: &Arc<AutofsPoint>, pkt: &sys::AutofsV5Pac
     let logopt = ap.logopt();
     let entry = ap.entry();
     entry.source_writelock();
-    let Some((mc, id)) = find_by_ino(ap, pkt.dev as u64, pkt.ino, false) else {
-        crit!(logopt, "handle_packet_expire_direct", "can't find map entry for ({},{})", pkt.dev, pkt.ino);
-        entry.source_unlock();
-        return 1;
-    };
-    let (key, me_fd, dev) = me_get(&mc, id, |e| (e.key.clone(), e.ioctlfd, e.dev)).unwrap();
-    if key.len() >= PATH_MAX {
-        crit!(logopt, "handle_packet_expire_direct", "lookup key is too long");
-        entry.source_unlock();
-        return 1;
-    }
-    // Can't expire it if it isn't mounted.
-    if me_fd == -1 {
-        let fd = mounts::open_ioctlfd(logopt, &key, dev);
-        if fd == -1 {
-            entry.source_unlock();
-            return 1;
+    let dev = pkt.dev as u64;
+    let (mc, key, ioctlfd) = match find_by_ino(ap, dev, pkt.ino, false) {
+        None => {
+            let Some((path, fd)) = do_table_lookup_ino(ap, dev, pkt.ino) else {
+                // QUIRK: C also unlocks the master mutex here, which it
+                // doesn't hold (a no-op for its plain mutex).
+                entry.source_unlock();
+                return 1;
+            };
+            (None, path, fd)
         }
-        dev_ioctl::send_ready(logopt, fd, pkt.wait_queue_token);
-        dev_ioctl::close(fd);
-        entry.source_unlock();
-        return 0;
-    }
+        Some((mc, id)) => {
+            let (key, me_fd, me_dev) = me_get(&mc, id, |e| (e.key.clone(), e.ioctlfd, e.dev)).unwrap();
+            if key.len() >= PATH_MAX {
+                error!(logopt, "handle_packet_expire_direct", "direct mount path too long {}", key);
+                dev_ioctl::send_fail(logopt, me_fd, pkt.wait_queue_token, -libc::ENAMETOOLONG);
+                dev_ioctl::close(me_fd);
+                entry.source_unlock();
+                return 1;
+            }
+            // Can't expire it if it isn't mounted.
+            if me_fd == -1 {
+                let fd = mounts::open_ioctlfd(logopt, &key, me_dev);
+                if fd == -1 {
+                    logerr!("handle_packet_expire_direct", "1141", "can't open ioctlfd for {}", key);
+                    entry.source_unlock();
+                    return 1;
+                }
+                dev_ioctl::send_ready(logopt, fd, pkt.wait_queue_token);
+                dev_ioctl::close(fd);
+                entry.source_unlock();
+                return 0;
+            }
+            (Some(mc), key, me_fd)
+        }
+    };
     let mt = DPending {
         ap: ap.clone(),
-        ioctlfd: me_fd,
-        mc: mc.clone(),
+        ioctlfd,
+        mc,
         name: key.clone(),
         dev,
         uid: 0,
@@ -791,7 +854,7 @@ pub fn handle_packet_expire_direct(ap: &Arc<AutofsPoint>, pkt: &sys::AutofsV5Pac
     let hs2 = hs.clone();
     if state::spawn_detached("expire_dir", move || do_expire_direct(mt, hs2)).is_none() {
         error!(logopt, "handle_packet_expire_direct", "expire thread create failed");
-        dev_ioctl::send_fail(logopt, me_fd, pkt.wait_queue_token, -libc::EAGAIN);
+        dev_ioctl::send_fail(logopt, ioctlfd, pkt.wait_queue_token, -libc::EAGAIN);
         entry.source_unlock();
         return 1;
     }
@@ -845,7 +908,7 @@ fn do_mount_direct(mut mt: DPending, hs: Arc<Handshake>) {
             Some(t) => t == AUTOFS_SUPER_MAGIC && !sbmnt,
         };
         {
-            let mut c = mt.mc.lock();
+            let mut c = mt.mc.as_ref().expect("mount request cache").lock();
             if let Some(p) = c.lookup_distinct(&mt.name) {
                 // Keep the descriptor of a multi-mount with no real mount at
                 // its base, so it expires.
@@ -874,7 +937,7 @@ fn do_mount_direct(mut mt: DPending, hs: Arc<Handshake>) {
         info!(logopt, "failed to mount {}", mt.name);
         // A failed multi-mount subtree keeps the tree expiring.
         let nonroot = {
-            let c = mt.mc.lock();
+            let c = mt.mc.as_ref().expect("mount request cache").lock();
             c.lookup_distinct(&mt.name).is_some_and(|p| c.get(p).mm_nonroot())
         };
         if nonroot {
@@ -902,7 +965,19 @@ pub fn handle_packet_missing_direct(ap: &Arc<AutofsPoint>, pkt: &sys::AutofsV5Pa
         master::master_mutex_unlock();
     };
     let Some((mc, id)) = find_by_ino(ap, pkt.dev as u64, pkt.ino, true) else {
-        logerr!("handle_packet_missing_direct", "1352", "can't find map entry for ({},{})", pkt.dev, pkt.ino);
+        // Recover from the missing map entry by detaching the trigger that
+        // sent the request, so the VFS no longer sees it.
+        if let Some((path, fd)) = do_table_lookup_ino(ap, pkt.dev as u64, pkt.ino) {
+            info!(logopt, "forcing umount of direct mount {}", path);
+            if sys::umount2(&path, libc::MNT_DETACH) == -1 {
+                warn!(logopt, "failed to force umount {}: {}", path, sys::strerror(sys::errno()));
+            }
+            if sys::rmdir(&path) == -1 {
+                warn!(logopt, "failed to remove dir {}: {}", path, sys::strerror(sys::errno()));
+            }
+            dev_ioctl::send_fail(logopt, fd, pkt.wait_queue_token, -libc::EINVAL);
+            dev_ioctl::close(fd);
+        }
         unlock();
         return 1;
     };
@@ -915,7 +990,6 @@ pub fn handle_packet_missing_direct(ap: &Arc<AutofsPoint>, pkt: &sys::AutofsV5Pa
     let ioctlfd = mounts::open_ioctlfd(logopt, &key, dev);
     if ioctlfd == -1 {
         unlock();
-        crit!(logopt, "handle_packet_missing_direct", "failed to create ioctl fd for {}", key);
         return 1;
     }
     debug!(
@@ -943,7 +1017,7 @@ pub fn handle_packet_missing_direct(ap: &Arc<AutofsPoint>, pkt: &sys::AutofsV5Pa
     let mt = DPending {
         ap: ap.clone(),
         ioctlfd,
-        mc,
+        mc: Some(mc),
         name: key,
         dev,
         uid: pkt.uid,

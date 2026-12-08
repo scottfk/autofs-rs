@@ -565,7 +565,7 @@ fn open_read(path: &[u8]) -> Option<(Vec<u8>, bool)> {
         Ok(Ok(d)) => Some((d, false)),
         Ok(Err(_)) => Some((Vec::new(), true)),
         Err(e) => {
-            logerr!("open_fopen_r", "211", "failed to open file: {}", sys::strerror(e));
+            logerr!("open_fopen_r", "208", "failed to open file: {}", sys::strerror(e));
             None
         }
     }

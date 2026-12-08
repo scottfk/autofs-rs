@@ -343,6 +343,13 @@ pub fn pipe_cloexec() -> Result<(Fd, Fd), i32> {
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 { Ok((fds[0], fds[1])) } else { Err(errno()) }
 }
 
+/// Block the calling thread for good (a C self-deadlock).
+pub fn block_forever() -> ! {
+    loop {
+        std::thread::park();
+    }
+}
+
 /// `close(fd)`.
 pub fn close(fd: Fd) -> i32 {
     // SAFETY: no memory-safety preconditions.
@@ -387,10 +394,53 @@ pub fn waitpid(pid: i32) -> (i32, i32) {
 pub enum ChildPrep {
     /// Nothing.
     None,
-    /// `do_spawn()`'s `SPAWN_OPT_OPEN` handling for a local-path location: open
-    /// the location (to trigger a dependent mount), and refuse a bind onto an
-    /// autofs mount.
-    OpenLocation { loc: Vec<u8>, is_bind_to_autofs: bool },
+    /// `do_spawn()`'s `SPAWN_OPT_OPEN` handling when getting the group lists
+    /// failed: write the warning and run the program.
+    Warn(Vec<u8>),
+    /// `do_spawn()`'s `SPAWN_OPT_OPEN` handling for a local-path location
+    /// requested by a user: as the user (`euid`, `egid`, `groups`), open the
+    /// location (to trigger a dependent mount), go back to root and the
+    /// daemon's `saved_groups`, and refuse a bind onto an autofs mount.
+    OpenLocation {
+        loc: Vec<u8>,
+        is_bind_to_autofs: bool,
+        euid: u32,
+        egid: u32,
+        groups: Vec<libc::gid_t>,
+        saved_groups: Vec<libc::gid_t>,
+    },
+}
+
+/// `getgrouplist(user, group, groups, &n)` with room for `n` groups: its
+/// result, `n` afterwards and the groups it filled in.
+pub fn getgrouplist(user: &[u8], group: u32, n: usize) -> (i32, usize, Vec<libc::gid_t>) {
+    let u = cstring(user);
+    let mut v: Vec<libc::gid_t> = vec![0; n];
+    let mut cnt = n as c_int;
+    let p = if n == 0 { std::ptr::null_mut() } else { v.as_mut_ptr() };
+    // SAFETY: v has room for cnt groups (none with a NULL pointer).
+    let r = unsafe { libc::getgrouplist(u.as_ptr(), group, p, &mut cnt) };
+    let cnt = cnt.max(0) as usize;
+    v.truncate(cnt.min(n));
+    (r, cnt, v)
+}
+
+/// `getuid()`.
+pub fn getuid() -> u32 {
+    // SAFETY: no preconditions.
+    unsafe { libc::getuid() }
+}
+
+/// `getgid()`.
+pub fn getgid() -> u32 {
+    // SAFETY: no preconditions.
+    unsafe { libc::getgid() }
+}
+
+/// The `strerror()` texts of the errors set*id() and setgroups() can give,
+/// made before a fork (the child can't call `strerror()` safely).
+fn id_errors() -> Vec<(c_int, Vec<u8>)> {
+    [libc::EPERM, libc::EINVAL, libc::EFAULT, libc::ENOMEM, libc::EAGAIN].iter().map(|&e| (e, strerror(e))).collect()
 }
 
 /// `fork()` a child with its stdout and stderr on the write end of `pipe_w`,
@@ -401,11 +451,24 @@ pub fn spawn(prog: &[u8], argv: &[Vec<u8>], pipe_r: Fd, pipe_w: Fd, prep: &Child
     let argv_c: Vec<CString> = argv.iter().map(|a| cstring(a)).collect();
     let mut argv_p: Vec<*const c_char> = argv_c.iter().map(|a| a.as_ptr()).collect();
     argv_p.push(std::ptr::null());
-    let (loc_c, bind_autofs) = match prep {
-        ChildPrep::None => (None, false),
-        ChildPrep::OpenLocation { loc, is_bind_to_autofs } => (Some(cstring(loc)), *is_bind_to_autofs),
+    let (loc_c, bind_autofs, warn, ids) = match prep {
+        ChildPrep::None => (None, false, None, None),
+        ChildPrep::Warn(w) => (None, false, Some(w.as_slice()), None),
+        ChildPrep::OpenLocation { loc, is_bind_to_autofs, euid, egid, groups, saved_groups } => {
+            (Some(cstring(loc)), *is_bind_to_autofs, None, Some((*euid, *egid, groups, saved_groups)))
+        }
     };
+    let errs = id_errors();
     let msg = b"error: can't bind to an autofs mount\n";
+    // "warning: <what>: <strerror(errno)>\n" on stderr, in the child.
+    let id_warn = |what: &[u8]| {
+        let e = errno();
+        let text = errs.iter().find(|(n, _)| *n == e).map_or(&b"Unknown error"[..], |(_, t)| t.as_slice());
+        for part in [&b"warning: "[..], what, b": ", text, b"\n"] {
+            // SAFETY: write(2) of a valid buffer.
+            unsafe { libc::write(2, part.as_ptr().cast(), part.len()) };
+        }
+    };
     // SAFETY: between fork and exec the child makes only async-signal-safe calls
     // on memory prepared above.
     unsafe {
@@ -418,19 +481,41 @@ pub fn spawn(prog: &[u8], argv: &[Vec<u8>], pipe_r: Fd, pipe_w: Fd, prep: &Child
         libc::dup2(pipe_w, 1);
         libc::dup2(pipe_w, 2);
         libc::close(pipe_w);
-        if let Some(loc) = &loc_c {
+        if let Some(w) = warn {
+            libc::write(2, w.as_ptr().cast(), w.len());
+        }
+        if let (Some(loc), Some((euid, egid, groups, saved))) = (&loc_c, ids) {
             let pgrp = libc::getpgrp();
+            // Pretend to be the requesting user, outside the daemon's process
+            // group, to trigger the mount.
+            if libc::setgroups(groups.len(), groups.as_ptr()) == -1 {
+                id_warn(b"setgroups");
+                libc::execv(prog_c.as_ptr(), argv_p.as_ptr());
+                libc::_exit(255);
+            }
+            if libc::setegid(egid) == -1 {
+                id_warn(b"setegid");
+            }
+            if libc::seteuid(euid) == -1 {
+                id_warn(b"seteuid");
+            }
             libc::setpgid(0, 0);
+            // Its result is the VFS's business: there may be other waiters.
             let fd = libc::open(loc.as_ptr(), libc::O_DIRECTORY);
             if fd != -1 {
                 libc::close(fd);
             }
-            // The "warning: seteuid/setegid" messages can't happen as root.
-            libc::seteuid(0);
-            libc::setegid(0);
+            if libc::seteuid(0) == -1 {
+                id_warn(b"seteuid");
+            }
+            if libc::setegid(0) == -1 {
+                id_warn(b"setegid");
+            }
             if pgrp >= 0 {
                 libc::setpgid(0, pgrp);
             }
+            // The daemon's groups, for the trailing mount.
+            libc::setgroups(saved.len(), saved.as_ptr());
             if bind_autofs {
                 libc::write(2, msg.as_ptr().cast(), msg.len());
                 libc::close(1);
@@ -1467,7 +1552,7 @@ pub fn open_sock(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
     let fd = unsafe { libc::socket(domain, ty | libc::SOCK_CLOEXEC, protocol) };
     if fd == -1 {
         let e = errno();
-        logerr!("open_sock", "181", "failed to open socket: {}", strerror(e));
+        logerr!("open_sock", "178", "failed to open socket: {}", strerror(e));
         set_errno(e);
     }
     fd

@@ -37,6 +37,7 @@ pub const MOUNT_FLAG_SLAVE: u32 = 0x0200;
 pub const MOUNT_FLAG_PRIVATE: u32 = 0x0400;
 pub const MOUNT_FLAG_STRICTEXPIRE: u32 = 0x0800;
 pub const MOUNT_FLAG_IGNORE: u32 = 0x1000;
+pub const MOUNT_FLAG_OFFSET_MOUNTED: u32 = 0x2000;
 
 pub const DAEMON_FLAGS_FOREGROUND: u32 = 0x0001;
 pub const DAEMON_FLAGS_SYSTEMD_SERVICE: u32 = 0x0002;
@@ -322,6 +323,11 @@ pub fn master_new_mapent(path: &[u8], age: i64) -> Arc<MasterMapent> {
 /// `master_find_mapent()`.
 pub fn master_find_mapent(master: &Master, path: &[u8]) -> Option<Arc<MasterMapent>> {
     master.mounts().into_iter().find(|e| cstr::eq(&e.path, path))
+}
+
+/// `master_find_mapent_by_path()`: the autofs point of the entry for `path`.
+pub fn master_find_mapent_by_path(master: &Master, path: &[u8]) -> Option<Arc<AutofsPoint>> {
+    master_find_mapent(master, path).and_then(|e| e.lock().ap.clone())
 }
 
 /// `master_add_mapent()`.
@@ -1095,27 +1101,26 @@ pub fn master_notify_submount(ap: &Arc<AutofsPoint>, path: &[u8], state: i32) ->
     state::st_mutex_lock();
     if this.lock().state == ST_SHUTDOWN {
         state::st_mutex_unlock();
-        return ret;
+        return 0;
     }
     let shutdown = ap.lock().shutdown;
     this.lock().shutdown = shutdown;
     state::st_add_task_locked(&this, state);
     state::st_mutex_unlock();
     state::st_wait_task(&this, state, 0);
-    // A submount going to ST_SHUTDOWN_PENDING or ST_SHUTDOWN_FORCE is waited
-    // for until it goes, or changes to ST_SHUTDOWN or ST_READY.
-    state::st_mutex_lock();
+    // A submount going to ST_SHUTDOWN, ST_SHUTDOWN_PENDING or
+    // ST_SHUTDOWN_FORCE is waited for until it goes or changes to ST_READY.
     while let Some(sb) = mnts_find_submount(path) {
+        state::st_mutex_lock();
         let st = sb.lock().state;
-        if st != ST_SHUTDOWN_PENDING && st != ST_SHUTDOWN_FORCE {
+        if st != ST_SHUTDOWN && st != ST_SHUTDOWN_PENDING && st != ST_SHUTDOWN_FORCE {
             ret = 0;
+            state::st_mutex_unlock();
             break;
         }
         state::st_mutex_unlock();
         sys::nanosleep_once(300_000_000);
-        state::st_mutex_lock();
     }
-    state::st_mutex_unlock();
     ret
 }
 
@@ -1146,7 +1151,7 @@ pub fn master_notify_state_change(master: &Arc<Master>, sig: i32) {
                     }
                 }
                 libc::SIGUSR1 => {
-                    c_assert!(st == ST_READY, "master.c", "1318", "ap->state == ST_READY");
+                    c_assert!(st == ST_READY, "master.c", "1385", "ap->state == ST_READY");
                     next = ST_PRUNE;
                     state::st_add_task_locked(&ap, next);
                 }
@@ -1223,7 +1228,7 @@ pub fn add_join(id: usize, h: std::thread::JoinHandle<()>) {
 static JOINS: Mutex<Vec<(usize, std::thread::JoinHandle<()>)>> = Mutex::new(Vec::new());
 
 /// `check_update_map_sources()`.
-fn check_update_map_sources(entry: &Arc<MasterMapent>, readall: bool) {
+pub fn check_update_map_sources(entry: &Arc<MasterMapent>, readall: bool) {
     let ap = entry.ap();
     let mut map_stale = readall;
     entry.source_writelock();
@@ -1247,9 +1252,19 @@ fn check_update_map_sources(entry: &Arc<MasterMapent>, readall: bool) {
     }
     entry.lock().maps = keep;
     entry.source_unlock();
-    if map_stale {
+    // No update request when the primary map is the "hosts" map (or there
+    // are no maps).
+    if map_stale && !entry.maps().is_empty() && !primary_map_is_hosts(&ap) {
         state::st_add_task(&ap, ST_READMAP);
     }
+}
+
+/// Whether the primary map is the "hosts" map. A map without a type isn't.
+///
+/// Where the port differs: unpatched 5.2.0 `strcmp()`s the NULL type and
+/// dies; this is upstream's fix (ae95ab89), which the reference gets too.
+fn primary_map_is_hosts(ap: &AutofsPoint) -> bool {
+    ap.entry().maps().first().is_some_and(|m| m.ty().as_deref() == Some(&b"hosts"[..]))
 }
 
 /// `master_mount_mounts()`.
@@ -1376,6 +1391,10 @@ pub fn master_find_mapent_by_devid(master: &Master, devid: u64) -> Option<Arc<Au
 
 /// `send_map_update_request()`.
 pub fn send_map_update_request(ap: &Arc<AutofsPoint>) {
+    // No update request when the primary map is the "hosts" map.
+    if primary_map_is_hosts(ap) {
+        return;
+    }
     let mut need_update = false;
     for map in ap.entry().maps() {
         if check_stale_instances(&map) {

@@ -92,7 +92,6 @@ fn mount_nfs(
     let name = cstr::c(name);
     let mut symlink = name.first() != Some(&b'/') && apflags & MOUNT_FLAG_SYMLINK != 0;
     let mut nobind = apflags & MOUNT_FLAG_NOBIND != 0;
-    let mut nosymlink = false;
     let mut port: i32 = -1;
     let mut ro = false;
     let mut rdma = false;
@@ -119,8 +118,9 @@ fn mount_nfs(
     } else if mount_default_proto == 4 {
         vers |= NFS4_VERS_DEFAULT;
     }
-    // "nosymlink" is only accepted (and warned about) now; options for NFS
-    // go on, as C leaves them in its buffer.
+    // "nosymlink" (deprecated, with a warning) is "nobind" now; options for
+    // NFS go on, as C leaves them in its buffer. A negative port= is warned
+    // about and kept.
     let mut nfsoptions: Option<Vec<u8>> = None;
     if let Some(o) = options {
         let o = cstr::c(o);
@@ -152,7 +152,7 @@ fn mount_nfs(
                     logopt,
                     "mount(nfs): the \"nosymlink\" option is depricated and will soon be removed, use the \"nobind\" option instead"
                 );
-                nosymlink = true;
+                nobind = true;
             } else if opt_is(b"symlink", c, o_len) {
                 if name.first() != Some(&b'/') {
                     symlink = true;
@@ -177,7 +177,7 @@ fn mount_nfs(
                     let n = o_len.saturating_sub(5);
                     port = cstr::atoi(&c[5..5 + n.min(c.len().saturating_sub(5))]);
                     if port < 0 {
-                        port = 0;
+                        warn!(logopt, "mount(nfs): port is negative");
                     }
                 } else if opt_is(b"proto=udp", c, o_len) || opt_is(b"udp", c, o_len) {
                     vers &= !TCP_REQUESTED;
@@ -210,13 +210,7 @@ fn mount_nfs(
             vers |= NFS_PROTO_MASK;
         }
         let nfso = cstr::c(&np).to_vec();
-        mountlog(bfmt!(
-            "mount(nfs): nfs options=\"{}\", nobind={}, nosymlink={}, ro={}",
-            nfso,
-            nobind as i32,
-            nosymlink as i32,
-            ro as i32
-        ));
+        mountlog(bfmt!("mount(nfs): nfs options=\"{}\", nobind={}, ro={}", nfso, nobind as i32, ro as i32));
         nfsoptions = Some(nfso);
     }
     let Some(fullpath) = crate::libautofs::mounts::mount_fullpath(4096, root, name) else {
@@ -279,8 +273,8 @@ fn mount_nfs(
     'hosts: {
         for this in &hosts {
             // Local: bind mount it, unless asked not to.
-            if !(nosymlink || nobind) && this.proximity == PROXIMITY_LOCAL {
-                debug!(logopt, "mount_mount", "mount(nfs): {} is local, attempt bind mount", name);
+            if !nobind && this.proximity == PROXIMITY_LOCAL {
+                debug!(logopt, "try_hosts", "mount(nfs): {} is local, attempt bind mount", name);
                 let bind_options: &[u8] = if symlink {
                     b"symlink"
                 } else if ro {
@@ -312,7 +306,7 @@ fn mount_nfs(
                 && defaults::defaults_use_hostname_for_mounts() == 0
             {
                 let Some(n_addr) = rpc_subs::get_addr_string(addr.raw()) else {
-                    error!(logopt, "mount_mount", "get_addr_string: {}", sys::strerror(sys::errno()));
+                    error!(logopt, "try_hosts", "get_addr_string: {}", sys::strerror(sys::errno()));
                     break 'hosts;
                 };
                 loc = if addr.family == libc::AF_INET6 { [b"[", &n_addr[..], b"]"].concat() } else { n_addr };

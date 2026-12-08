@@ -99,7 +99,7 @@ impl LookupProgram {
         let (pr, pw) = match sys::pipe_cloexec() {
             Ok(p) => p,
             Err(e) => {
-                logerr!("open_pipe", "161", "failed to open pipe: {}", sys::strerror(e));
+                logerr!("open_pipe", "158", "failed to open pipe: {}", sys::strerror(e));
                 return None;
             }
         };
@@ -108,7 +108,7 @@ impl LookupProgram {
             Err(e) => {
                 sys::close(pr);
                 sys::close(pw);
-                logerr!("open_pipe", "161", "failed to open pipe: {}", sys::strerror(e));
+                logerr!("open_pipe", "158", "failed to open pipe: {}", sys::strerror(e));
                 return None;
             }
         };
@@ -253,7 +253,7 @@ impl LookupProgram {
         sys::close(er);
         let (w, st) = sys::waitpid(f);
         if w != f {
-            logerr!("lookup_one", "399", "lookup(program): waitpid: {}", sys::strerror(sys::errno()));
+            logerr!("lookup_one", "401", "lookup(program): waitpid: {}", sys::strerror(sys::errno()));
             return None;
         }
         if mapent.is_empty() || !libc::WIFEXITED(st) || libc::WEXITSTATUS(st) != 0 {

@@ -56,7 +56,7 @@ pub fn read_mount_table(path: &[u8]) -> Option<Vec<Mnt>> {
     let data = match sys::read_file(path) {
         Ok(d) => d,
         Err(e) => {
-            logerr!("open_fopen_r", "211", "failed to open file: {}", sys::strerror(e));
+            logerr!("open_fopen_r", "208", "failed to open file: {}", sys::strerror(e));
             return None;
         }
     };
@@ -105,6 +105,50 @@ fn table_is_mounted(mp: &[u8], ty: u32) -> bool {
         }
     }
     false
+}
+
+/// `table_lookup_ino()`: the autofs mount a request with this device and
+/// inode came from, looked up the hard way in the mount table (its map
+/// entry is gone), with an ioctl descriptor open on it.
+pub fn table_lookup_ino(logopt: u32, dev: u64, ino: u64) -> Option<(Vec<u8>, i32)> {
+    use crate::libautofs::dev_ioctl::{self, AUTOFS_TYPE_DIRECT, AUTOFS_TYPE_INDIRECT, AUTOFS_TYPE_OFFSET};
+    let has = |h: &[u8], n: &[u8]| h.windows(n.len()).any(|w| w == n);
+    let tab = read_mount_table(b"/proc/mounts")?;
+    for m in tab {
+        if m.ty != b"autofs" {
+            continue;
+        }
+        let ty = if has(&m.opts, b"indirect") {
+            AUTOFS_TYPE_INDIRECT
+        } else if has(&m.opts, b"offset") {
+            AUTOFS_TYPE_OFFSET
+        } else {
+            AUTOFS_TYPE_DIRECT
+        };
+        let (ret, devid) = dev_ioctl::mount_device(&m.dir, ty);
+        if ret == -1 || ret == 0 {
+            continue;
+        }
+        // The device and inode are unique, so there's only the one.
+        let fd = open_ioctlfd(logopt, &m.dir, devid);
+        if fd == -1 {
+            break;
+        }
+        let Some(st) = sys::fstat(fd) else {
+            dev_ioctl::close(fd);
+            break;
+        };
+        if m.dir.len() > libc::PATH_MAX as usize {
+            dev_ioctl::close(fd);
+            sys::set_errno(libc::ENAMETOOLONG);
+            break;
+        }
+        if st.st_dev == dev && st.st_ino == ino {
+            return Some((m.dir, fd));
+        }
+        dev_ioctl::close(fd);
+    }
+    None
 }
 
 /// `ioctl_is_mounted()`: the `ISMOUNTPOINT` ioctl, or the mount table when it
@@ -217,29 +261,9 @@ const AUTOFS_MAX_PROTO_VERSION: u32 = 5;
 pub const MOUNT_FLAG_STRICTEXPIRE: u32 = 0x0800;
 pub const MOUNT_FLAG_IGNORE: u32 = 0x1000;
 
-/// `cacl_max_options_len()`.
-fn calc_max_options_len(flags: u32) -> usize {
-    let (maj, min) = (get_kver_major(), get_kver_minor());
-    let mut max_len = 79 + 1;
-    if maj < 5 || (maj == 5 && min < 4) {
-        return max_len;
-    }
-    if flags & MOUNT_FLAG_STRICTEXPIRE != 0 {
-        max_len += 13;
-    }
-    if maj == 5 && min < 5 {
-        return max_len;
-    }
-    if flags & MOUNT_FLAG_IGNORE != 0 {
-        max_len += 7;
-    }
-    max_len
-}
-
 /// `make_options_string()`: the autofs mount options.
 pub fn make_options_string(_path: &[u8], pipefd: i32, ty: Option<&str>, flags: u32) -> Vec<u8> {
     let (maj, min) = (get_kver_major(), get_kver_minor());
-    let max_len = calc_max_options_len(flags);
     // SAFETY-free: getpgrp() via the sys layer.
     let pgrp = sys::getpgrp() as u32;
     let mut o = match ty {
@@ -247,31 +271,18 @@ pub fn make_options_string(_path: &[u8], pipefd: i32, ty: Option<&str>, flags: u
         None => format!("fd={pipefd},pgrp={pgrp},minproto=5,maxproto={AUTOFS_MAX_PROTO_VERSION}"),
     }
     .into_bytes();
-    let truncated = |mut o: Vec<u8>| {
-        logerr!("make_options_string", "789", "buffer to small for options - truncated");
-        o.truncate(max_len - 1);
-        o
-    };
-    if o.len() >= max_len {
-        return truncated(o);
-    }
+    // C's buffer (cacl_max_options_len()) always fits the string.
     if maj < 5 || (maj == 5 && min < 4) {
         return o;
     }
     if flags & MOUNT_FLAG_STRICTEXPIRE != 0 {
         o.extend_from_slice(b",strictexpire");
-        if o.len() >= max_len {
-            return truncated(o);
-        }
     }
     if maj == 5 && min < 5 {
         return o;
     }
     if flags & MOUNT_FLAG_IGNORE != 0 {
         o.extend_from_slice(b",ignore");
-        if o.len() >= max_len {
-            return truncated(o);
-        }
     }
     o
 }
@@ -395,8 +406,10 @@ pub fn tsv() -> Option<Tsv> {
     TSV.with(|t| t.borrow().clone())
 }
 
-/// `set_tsd_user_vars()`. Without a passwd entry the thread keeps what it had.
+/// `set_tsd_user_vars()`. The previous request's variables go first, so
+/// without a passwd entry the thread has none.
 pub fn set_tsd_user_vars(logopt: u32, uid: u32, gid: u32) {
+    TSV.with(|t| *t.borrow_mut() = None);
     let Some((user, home)) = sys::getpwuid(uid) else {
         error!(logopt, "set_tsd_user_vars", "failed to get passwd info from getpwuid_r");
         return;
@@ -479,21 +492,24 @@ pub fn ext_mount_add(path: &[u8], umount: Option<&[u8]>) -> bool {
     true
 }
 
-/// `ext_mount_remove()`: true when the last use went.
+/// `ext_mount_remove()`: drop a use; true when the entry went (no uses left
+/// and nothing mounted there any more).
 pub fn ext_mount_remove(path: &[u8]) -> bool {
     let mut g = EXT_MOUNTS.lock().unwrap();
     let Some(i) = g.iter().position(|e| cstr::eq(&e.mp, path)) else { return false };
-    g[i].refs -= 1;
     if g[i].refs != 0 {
-        return false;
+        g[i].refs -= 1;
     }
-    g.remove(i);
-    true
+    if g[i].refs == 0 && !is_mounted(path, MNTS_REAL) {
+        g.remove(i);
+        return true;
+    }
+    false
 }
 
-/// `ext_mount_inuse()`: the external mount's use count.
-pub fn ext_mount_inuse(path: &[u8]) -> u32 {
-    EXT_MOUNTS.lock().unwrap().iter().find(|e| cstr::eq(&e.mp, path)).map_or(0, |e| e.refs)
+/// `ext_mount_inuse()`: whether there's an entry for `path`.
+pub fn ext_mount_inuse(path: &[u8]) -> bool {
+    EXT_MOUNTS.lock().unwrap().iter().any(|e| cstr::eq(&e.mp, path))
 }
 
 /// A `struct mnt_list`, as far as amd mounts use it.
@@ -507,14 +523,19 @@ pub struct MntList {
     pub amd_type: Option<Vec<u8>>,
     pub amd_opts: Option<Vec<u8>>,
     pub amd_cache_opts: u32,
+    /// The amd entry's flags (`AMD_MOUNT_OPT_UNMOUNT` when it isn't an amd
+    /// mount) and `utimeout` (-1 when unset).
+    pub amd_flags: u64,
+    pub amd_utimeout: u32,
     /// Whether it's on its autofs point's `amdmounts` list.
     pub on_amdmounts: bool,
     /// The autofs point whose `mounts` list it's on (its id; 0 for none), and
     /// when it was added there (the list is newest first).
     pub mount_ap: usize,
     pub mount_seq: u64,
-    /// The submount it is (`MNTS_AUTOFS`).
-    pub sub_ap: Option<std::sync::Weak<crate::daemon::master::AutofsPoint>>,
+    /// `ap`: the submount it is (`MNTS_AUTOFS`), else the autofs point that
+    /// first added it as a mount or an amd mount.
+    pub ap: Option<std::sync::Weak<crate::daemon::master::AutofsPoint>>,
     /// When it went on its parent's `submounts` list (0: not on it).
     pub sub_seq: u64,
 }
@@ -529,7 +550,13 @@ fn mnts_get_mount(g: &mut Vec<MntList>, mp: &[u8]) -> usize {
         g[i].refs += 1;
         return i;
     }
-    g.push(MntList { mp: cstr::c(mp).to_vec(), refs: 1, ..MntList::default() });
+    g.push(MntList {
+        mp: cstr::c(mp).to_vec(),
+        refs: 1,
+        amd_flags: crate::modules::amd_parse::AMD_MOUNT_OPT_UNMOUNT,
+        amd_utimeout: u32::MAX,
+        ..MntList::default()
+    });
     g.len() - 1
 }
 
@@ -541,11 +568,19 @@ fn mnts_put_mount(g: &mut Vec<MntList>, i: usize) {
 }
 
 /// `mnts_add_amdmount()`: the entry's mount point, flagged as an amd mount.
-pub fn mnts_add_amdmount(entry: &crate::modules::amd_parse::AmdEntry) -> Option<Vec<u8>> {
+pub fn mnts_add_amdmount(
+    ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>,
+    entry: &crate::modules::amd_parse::AmdEntry,
+) -> Option<Vec<u8>> {
     let path = entry.path.as_deref()?;
     let mut g = MNTS.lock().unwrap();
     let i = mnts_get_mount(&mut g, path);
     let m = &mut g[i];
+    if m.ap.is_none() {
+        m.ap = Some(std::sync::Arc::downgrade(ap));
+    }
+    m.amd_flags = entry.flags;
+    m.amd_utimeout = entry.utimeout;
     m.ext_mp = entry.fs.clone();
     m.amd_pref = entry.pref.clone();
     m.amd_type = entry.ty.clone();
@@ -570,6 +605,8 @@ pub fn mnts_remove_amdmount(mp: &[u8]) {
     m.amd_type = None;
     m.amd_pref = None;
     m.amd_opts = None;
+    m.amd_flags = crate::modules::amd_parse::AMD_MOUNT_OPT_UNMOUNT;
+    m.amd_utimeout = u32::MAX;
     m.amd_cache_opts = 0;
     mnts_put_mount(&mut g, i);
 }
@@ -590,7 +627,11 @@ pub fn mnts_find_amdmount(path: &[u8]) -> Option<MntList> {
 
 /// `mnts_add_mount()`: `name` (under the autofs point unless absolute) with
 /// `flags`, on the point's mounted list if it's `MNTS_MOUNTED`.
-pub fn mnts_add_mount(ap: &crate::daemon::master::AutofsPoint, name: &[u8], flags: u32) -> Option<Vec<u8>> {
+pub fn mnts_add_mount(
+    ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>,
+    name: &[u8],
+    flags: u32,
+) -> Option<Vec<u8>> {
     let mp = if name.first() == Some(&b'/') {
         cstr::c(name).to_vec()
     } else {
@@ -599,6 +640,9 @@ pub fn mnts_add_mount(ap: &crate::daemon::master::AutofsPoint, name: &[u8], flag
     let mut g = MNTS.lock().unwrap();
     let i = mnts_get_mount(&mut g, &mp);
     let m = &mut g[i];
+    if m.ap.is_none() {
+        m.ap = Some(std::sync::Arc::downgrade(ap));
+    }
     m.flags |= flags;
     if m.flags & MNTS_MOUNTED != 0 && m.mount_ap == 0 {
         m.mount_ap = ap.id;
@@ -622,15 +666,16 @@ pub fn mnts_remove_mount(mp: &[u8], flags: u32) {
 }
 
 /// `mnts_set_mounted_mount()`.
-pub fn mnts_set_mounted_mount(ap: &crate::daemon::master::AutofsPoint, name: &[u8], flags: u32) {
+pub fn mnts_set_mounted_mount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, name: &[u8], flags: u32) {
     if mnts_add_mount(ap, name, flags).is_none() {
         error!(ap.logopt(), "mnts_set_mounted_mount", "failed to add mount {} to mounted list", name);
     }
 }
 
-/// `mnts_has_mounted_mounts()`.
+/// `mnts_has_mounted_mounts()`: mounts or submounts.
 pub fn mnts_has_mounted_mounts(ap: &crate::daemon::master::AutofsPoint) -> bool {
-    MNTS.lock().unwrap().iter().any(|m| m.mount_ap == ap.id)
+    let g = MNTS.lock().unwrap();
+    g.iter().any(|m| m.mount_ap == ap.id) || !submounts_locked(&g, ap.id).is_empty()
 }
 
 /// `mnts_get_expire_list()`: the point's mounted mounts, longest path first
@@ -654,7 +699,7 @@ pub fn mnts_find_submount(path: &[u8]) -> Option<std::sync::Arc<crate::daemon::m
     let g = MNTS.lock().unwrap();
     g.iter()
         .find(|m| cstr::eq(&m.mp, path) && m.refs != 0 && m.flags & MNTS_AUTOFS != 0)
-        .and_then(|m| m.sub_ap.as_ref().and_then(|w| w.upgrade()))
+        .and_then(|m| m.ap.as_ref().and_then(|w| w.upgrade()))
 }
 
 /// Whether a submount is mounted at `path` (`mnts_find_submount() != NULL`).
@@ -670,65 +715,94 @@ pub fn mnts_remove_submount(mp: &[u8]) {
         && g[i].flags & MNTS_AUTOFS != 0
     {
         g[i].flags &= !MNTS_AUTOFS;
-        g[i].sub_ap = None;
+        g[i].ap = None;
         g[i].sub_seq = 0;
         mnts_put_mount(&mut g, i);
     }
+}
+
+/// The submounts on the list of the autofs point with id `ap_id`
+/// (`ap->submounts`), in list order.
+fn submounts_locked(g: &[MntList], ap_id: usize) -> Vec<std::sync::Arc<crate::daemon::master::AutofsPoint>> {
+    let mut v: Vec<(u64, std::sync::Arc<crate::daemon::master::AutofsPoint>)> = g
+        .iter()
+        .filter(|m| m.sub_seq != 0)
+        .filter_map(|m| m.ap.as_ref().and_then(|w| w.upgrade()).map(|s| (m.sub_seq, s)))
+        .filter(|(_, s)| s.parent.as_ref().is_some_and(|p| p.id == ap_id))
+        .collect();
+    v.sort_by_key(|(q, _)| *q);
+    v.into_iter().map(|(_, s)| s).collect()
 }
 
 /// The submounts whose parent is `ap` (`ap->submounts`), in list order.
 pub fn mnts_submounts_of(
     ap: &crate::daemon::master::AutofsPoint,
 ) -> Vec<std::sync::Arc<crate::daemon::master::AutofsPoint>> {
-    let g = MNTS.lock().unwrap();
-    let mut v: Vec<(u64, std::sync::Arc<crate::daemon::master::AutofsPoint>)> = g
-        .iter()
-        .filter(|m| m.sub_seq != 0)
-        .filter_map(|m| m.sub_ap.as_ref().and_then(|w| w.upgrade()).map(|s| (m.sub_seq, s)))
-        .filter(|(_, s)| s.parent.as_ref().is_some_and(|p| p.id == ap.id))
-        .collect();
-    v.sort_by_key(|(q, _)| *q);
-    v.into_iter().map(|(_, s)| s).collect()
+    submounts_locked(&MNTS.lock().unwrap(), ap.id)
 }
 
-/// `mnt_find_submount_by_devid()`: depth first through `ap`'s submounts.
+/// `mnt_find_submount_by_devid()`: the submount with device `devid`
+/// somewhere below `ap`, searched through `ap`'s mounted mounts (into each
+/// one's `ap`) and then its submounts, depth first.
+///
+/// QUIRK: a plain mount's `ap` is the autofs point it's mounted in, so the
+/// search goes back into the same list for good and C dies of a stack
+/// overflow (`SIGSEGV`); so does a mount whose submount went (`ap` NULL).
 pub fn mnt_find_submount_by_devid(
     ap: &crate::daemon::master::AutofsPoint,
     devid: u64,
 ) -> Option<std::sync::Arc<crate::daemon::master::AutofsPoint>> {
-    for s in mnts_submounts_of(ap) {
+    let g = MNTS.lock().unwrap();
+    let mut stack = vec![ap.id];
+    find_submount_by_devid(&g, ap.id, devid, &mut stack)
+}
+
+fn find_submount_by_devid(
+    g: &[MntList],
+    ap_id: usize,
+    devid: u64,
+    stack: &mut Vec<usize>,
+) -> Option<std::sync::Arc<crate::daemon::master::AutofsPoint>> {
+    // `ap->mounts`: newest first.
+    let mut mounts: Vec<&MntList> = g.iter().filter(|m| m.mount_ap == ap_id && m.flags & MNTS_MOUNTED != 0).collect();
+    mounts.sort_by_key(|m| std::cmp::Reverse(m.mount_seq));
+    let descend = |owner: &std::sync::Arc<crate::daemon::master::AutofsPoint>, stack: &mut Vec<usize>| {
+        // The same lists again: C recurses until the stack runs out.
+        if stack.contains(&owner.id) {
+            sys::die_by_signal(libc::SIGSEGV);
+        }
+        stack.push(owner.id);
+        let r = find_submount_by_devid(g, owner.id, devid, stack);
+        stack.pop();
+        r
+    };
+    for m in mounts {
+        let Some(owner) = m.ap.as_ref().and_then(|w| w.upgrade()) else {
+            sys::die_by_signal(libc::SIGSEGV);
+        };
+        if let Some(f) = descend(&owner, stack) {
+            return Some(f);
+        }
+    }
+    for s in submounts_locked(g, ap_id) {
         if s.lock().dev == devid {
             return Some(s);
         }
-        if let Some(f) = mnt_find_submount_by_devid(&s, devid) {
+        if let Some(f) = descend(&s, stack) {
             return Some(f);
         }
     }
     None
 }
 
-/// `mnts_add_submount()`: the submount's entry, holding a reference, and on
-/// its parent's list; `None` on an owner conflict.
+/// `mnts_add_submount()`: the submount's entry, holding a reference, owned
+/// by the submount and on its parent's list. Always true (C's NULL is an
+/// allocation failure).
 pub fn mnts_add_submount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>) -> bool {
     let path = ap.path();
     let mut g = MNTS.lock().unwrap();
     let i = mnts_get_mount(&mut g, &path);
-    match g[i].sub_ap.as_ref().and_then(|w| w.upgrade()) {
-        None => g[i].sub_ap = Some(std::sync::Arc::downgrade(ap)),
-        Some(o) => {
-            let same_parent = match (&o.parent, &ap.parent) {
-                (Some(a), Some(b)) => a.id == b.id,
-                (None, None) => true,
-                _ => false,
-            };
-            if o.id != ap.id || !same_parent {
-                mnts_put_mount(&mut g, i);
-                drop(g);
-                error!(ap.logopt(), "mnts_add_submount", "conflict with submount owner: {}", path);
-                return false;
-            }
-        }
-    }
+    g[i].ap = Some(std::sync::Arc::downgrade(ap));
     g[i].flags |= MNTS_AUTOFS;
     if g[i].sub_seq == 0 {
         g[i].sub_seq = MOUNT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -736,16 +810,14 @@ pub fn mnts_add_submount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>
     true
 }
 
-/// `umount_ent()` (the daemon isn't shutting down here): unmount `path`; what
-/// `is_mounted()` says afterwards.
-pub fn umount_ent(logopt: u32, path: &[u8]) -> i32 {
-    umount_ent_state(logopt, path, crate::daemon::state::ST_INIT)
-}
-
-/// `umount_ent()` for a point in `state`: a forced shutdown unmounts lazily,
-/// and a shutdown checks that the mount really went.
-pub fn umount_ent_state(logopt: u32, path: &[u8], state: i32) -> i32 {
+/// `umount_ent()`: unmount `path` (lazily in a forced shutdown); what
+/// `is_mounted()` says afterwards. When it's gone and the daemon made `ap`'s
+/// mount point and isn't browsing, the directory goes too.
+pub fn umount_ent(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, path: &[u8]) -> i32 {
+    use crate::daemon::master::{MOUNT_FLAG_DIR_CREATED, MOUNT_FLAG_GHOST};
     use crate::daemon::state::{ST_SHUTDOWN, ST_SHUTDOWN_FORCE};
+    let logopt = ap.logopt();
+    let state = ap.lock().state;
     let rv = if state != ST_SHUTDOWN_FORCE {
         crate::daemon::spawn::spawn_umount(logopt, &[path])
     } else {
@@ -764,45 +836,65 @@ pub fn umount_ent_state(logopt: u32, path: &[u8], state: i32) -> i32 {
     }
     if mounted == 0 {
         mnts_remove_mount(path, MNTS_MOUNTED);
+        let flags = ap.lock().flags;
+        if flags & MOUNT_FLAG_DIR_CREATED != 0 && flags & MOUNT_FLAG_GHOST == 0 && sys::rmdir(path) == -1 {
+            let e = sys::errno();
+            warn!(logopt, "failed to remove dir {}: {}", path, sys::strerror(e));
+        }
     }
     mounted
 }
 
-/// `umount_amd_ext_mount()`: drop a use of an external mount, unmounting it
-/// (with its `umount` command if it has one) with the last.
-pub fn umount_amd_ext_mount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, path: &[u8]) -> i32 {
+/// `umount_amd_ext_mount()`: unmount the external mount at `path` (with its
+/// `umount` command if it has one) unless others use it; with `remove`, drop
+/// this use. 1 on success, 0 on failure.
+pub fn umount_amd_ext_mount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, path: &[u8], remove: bool) -> i32 {
     let logopt = ap.logopt();
     let (mp, umount) = {
         let g = EXT_MOUNTS.lock().unwrap();
-        match g.iter().find(|e| cstr::eq(&e.mp, path)) {
-            None => return 1,
-            Some(e) => (e.mp.clone(), e.umount.clone()),
+        let Some(e) = g.iter().find(|e| cstr::eq(&e.mp, path)) else { return 0 };
+        if e.refs > 1 {
+            let mp = e.mp.clone();
+            drop(g);
+            if !remove {
+                error!(logopt, "umount_amd_ext_mount", "reference count mismatch, called with remove false");
+            } else {
+                ext_mount_remove(&mp);
+            }
+            return 1;
+        }
+        // Checked with the table locked, as in C.
+        if !is_mounted(&e.mp, MNTS_REAL) {
+            let mp = e.mp.clone();
+            drop(g);
+            error!(logopt, "umount_amd_ext_mount", "failed to umount program mount at {}", mp);
+            if remove {
+                ext_mount_remove(&mp);
+            }
+            return 1;
+        }
+        (e.mp.clone(), e.umount.clone())
+    };
+    let rv = match umount {
+        None => (umount_ent(ap, &mp) == 0) as i32,
+        Some(umount) => {
+            let Some((prog, argv)) = crate::libautofs::parse_subs::construct_argv(&umount) else {
+                error!(logopt, "umount_amd_ext_mount", "failed to allocate args for umount of {}", mp);
+                return 0;
+            };
+            let ret = crate::daemon::spawn::spawnv(logopt, &prog, &argv);
+            (libc::WIFEXITED(ret) && libc::WEXITSTATUS(ret) == 0) as i32
         }
     };
-    if let Some(umount) = umount {
-        let Some((prog, argv)) = crate::libautofs::parse_subs::construct_argv(&umount) else { return 1 };
-        if !ext_mount_remove(&mp) {
-            return 0;
-        }
-        let rv = crate::daemon::spawn::spawnv(logopt, &prog, &argv);
-        if rv == -1 || (libc::WIFEXITED(rv) && libc::WEXITSTATUS(rv) != 0) {
-            error!(logopt, "umount_amd_ext_mount", "failed to umount program mount at {}", mp);
-            return rv;
-        }
-        debug!(logopt, "umount_amd_ext_mount", "umounted program mount at {}", mp);
+    if is_mounted(&mp, MNTS_REAL) {
+        error!(logopt, "umount_amd_ext_mount", "failed to umount external mount {}", mp);
+    } else {
+        info!(logopt, "umounted external mount {}", mp);
         let dev = ap.lock().dev;
         crate::daemon::automount::rmdir_path(ap, &mp, dev);
-        return 0;
     }
-    let mut rv = 1;
-    if ext_mount_remove(&mp) {
-        let state = ap.lock().state;
-        rv = umount_ent_state(logopt, &mp, state);
-        if rv != 0 {
-            error!(logopt, "umount_amd_ext_mount", "failed to umount external mount {}", mp);
-        } else {
-            debug!(logopt, "umount_amd_ext_mount", "umounted external mount {}", mp);
-        }
+    if remove {
+        ext_mount_remove(&mp);
     }
     rv
 }
@@ -850,6 +942,65 @@ fn do_remount_indirect(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, 
         }
     }
     status
+}
+
+/// `update_mounted_mounts_timeout()`: after a map reread, pass the update on
+/// to the submounts under `path` and set the amd per-mount expire timeouts
+/// again (so changes to them are seen).
+pub fn update_mounted_mounts_timeout(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, path: &[u8]) {
+    use crate::libautofs::dev_ioctl;
+    use crate::modules::amd_parse::{
+        AMD_MOUNT_OPT_MASK, AMD_MOUNT_OPT_NOUNMOUNT, AMD_MOUNT_OPT_UTIMEOUT, AMD_MOUNT_TYPE_AUTO,
+    };
+    let Some(names) = sys::scandir_alpha(path) else { return };
+    let (logopt, ioctlfd) = (ap.logopt(), ap.lock().ioctlfd);
+    // C walks the sorted names from the end.
+    for name in names.iter().rev() {
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let Some(buf) = crate::libautofs::cat_path::cat_path(libc::PATH_MAX as usize + 1, path, name) else {
+            return;
+        };
+        let mounted = matches!(dev_ioctl::ismountpoint(-1, &buf), Some(Ok(m)) if m != 0);
+        // An unmounted directory with nothing in it is skipped.
+        if !mounted {
+            match sys::scandir_alpha(&buf) {
+                None => continue,
+                Some(v) if v.len() <= 2 => continue,
+                Some(_) => {}
+            }
+        }
+        // A submount gets the map read request passed on.
+        if let Some(sub) = mnts_find_submount(&buf) {
+            crate::daemon::master::check_update_map_sources(&sub.entry(), true);
+        }
+        let Some(mnt) = mnts_find_amdmount(&buf) else { continue };
+        // For amd "auto" mounts the timeout is the per-mount timeout.
+        if mnt.amd_flags & AMD_MOUNT_TYPE_AUTO != 0 {
+            continue;
+        }
+        if mnt.amd_flags & AMD_MOUNT_OPT_MASK == 0 {
+            // No per-mount timeout: reset it, to be sure updates are seen.
+            dev_ioctl::timeout_path(logopt, ioctlfd, name, -1);
+            continue;
+        }
+        // "nounmount" (don't expire) and "utimeout" (expire after a timeout
+        // of the mount's own) are amd's per-mount expire options.
+        if mnt.amd_flags & AMD_MOUNT_OPT_NOUNMOUNT != 0 {
+            if mnt.amd_utimeout != 0 {
+                warn!(logopt, "non-zero timeout set, possible conflicting options");
+            }
+            info!(logopt, "set amd per-mount expire timeout to 0 for {}", buf);
+            dev_ioctl::timeout_path(logopt, ioctlfd, name, 0);
+        } else if mnt.amd_flags & AMD_MOUNT_OPT_UTIMEOUT != 0 {
+            if mnt.amd_utimeout == 0 {
+                warn!(logopt, "zero timeout set, possible conflicting options");
+            }
+            info!(logopt, "set amd per-mount expire timeout to {} for {}", mnt.amd_utimeout as i32, buf);
+            dev_ioctl::timeout_path(logopt, ioctlfd, name, i64::from(mnt.amd_utimeout));
+        }
+    }
 }
 
 /// `do_remount_direct()`.
@@ -901,7 +1052,6 @@ fn remount_active_mount(
         .and_then(|sid| crate::daemon::master::find_source(ap, sid));
     let timeout = crate::daemon::master::get_exp_timeout(ap, source.as_deref());
     if ap.lock().state == crate::daemon::state::ST_READMAP {
-        debug!(logopt, "remount_active_mount", "already mounted, update timeout");
         ops::timeout(fd, timeout);
         ops::close(fd);
         return REMOUNT_READ_MAP;
@@ -1003,7 +1153,8 @@ pub fn try_remount(ap: &std::sync::Arc<crate::daemon::master::AutofsPoint>, me: 
         let (mc, id) = me.unwrap();
         me_set(mc, id, |e| e.flags &= !MOUNT_FLAG_DIR_CREATED);
         // The multi-mount's parent for an offset (MM_PARENT), else the entry.
-        let pid = me_get(mc, id, |e| if e.is_mm() { e.mm_parent.unwrap_or(e.id) } else { e.id }).unwrap_or(id);
+        let pid = me_get(mc, id, |e| if e.is_mm() && !e.is_mm_root() { e.mm_parent.unwrap_or(e.id) } else { e.id })
+            .unwrap_or(id);
         let pkey = me_get(mc, pid, |e| e.key.clone()).unwrap_or_default();
         let mounted = if pkey.first() == Some(&b'/') {
             is_mounted(&pkey, MNTS_REAL)
@@ -1310,15 +1461,19 @@ fn delete_offset_tree(ap: &Ap, mc: &Mc, root: u64) -> bool {
             c.get_mut(p).mm_root = None;
         }
         let ret = c.delete(&key);
-        if ret != crate::libautofs::cache::CHE_OK {
+        let ok = ret == crate::libautofs::cache::CHE_OK;
+        if !ok {
             if let Some(p) = c.by_id(id) {
                 c.get_mut(p).mm_root = mm_root;
             }
             drop(c);
             warn!(logopt, "failed to delete offset {}", key);
-            return false;
+        } else {
+            drop(c);
         }
-        true
+        // Clean up nonstrict fails that didn't have a mount.
+        mnts_remove_mount(&key, MNTS_MOUNTED);
+        ok
     } else {
         me_set(mc, root, |e| {
             e.mm_root = None;
@@ -1413,8 +1568,12 @@ fn tree_mapent_mount_offset(ap: &Ap, mc: &Mc, oe: u64) -> i32 {
             warn!(ap.logopt(), "failed to mount offset");
             return 0;
         }
-        debug!(ap.logopt(), "tree_mapent_mount_offset", "ignoring \"nohide\" trigger {}", key);
-        me_set(mc, oe, |e| e.mapent = None);
+        // Only invalidate the offset trigger if a real mount isn't
+        // covering it.
+        if me_get(mc, oe, |e| e.flags).unwrap_or(0) & crate::daemon::master::MOUNT_FLAG_OFFSET_MOUNTED == 0 {
+            debug!(ap.logopt(), "tree_mapent_mount_offset", "ignoring \"nohide\" trigger {}", key);
+            me_set(mc, oe, |e| e.mapent = None);
+        }
     }
     1
 }
@@ -1430,7 +1589,7 @@ fn tree_mapent_umount_offset(ap: &Ap, mc: &Mc, oe: u64) -> i32 {
     let Some((key, ioctlfd)) = me_get(mc, oe, |e| (e.key.clone(), e.ioctlfd)) else { return ret };
     // An offset removed from the multi-mount with an active mount: invalidate
     // it rather than mount it again.
-    if (ioctlfd != -1 || is_mounted(&key, MNTS_REAL)) && umount_ent_state(logopt, &key, ap.lock().state) != 0 {
+    if (ioctlfd != -1 || is_mounted(&key, MNTS_REAL)) && umount_ent(ap, &key) != 0 {
         debug!(logopt, "tree_mapent_umount_offset", "offset {} has active mount, invalidate", key);
         me_set(mc, oe, |e| e.mapent = None);
         return 0;
@@ -1459,6 +1618,8 @@ fn tree_mapent_umount_offset(ap: &Ap, mc: &Mc, oe: u64) -> i32 {
 /// `tree_mapent_mount_offsets()`: the offsets nested directly in `oe`.
 pub fn tree_mapent_mount_offsets(ap: &Ap, mc: &Mc, oe: u64, nonstrict: bool) -> i32 {
     let strict = !nonstrict;
+    let key = me_get(mc, oe, |e| e.key.clone()).unwrap_or_default();
+    debug!(ap.logopt(), "tree_mapent_mount_offsets", "mounting offsets at base {}", crate::libautofs::cstr::c(&key));
     traverse_subtree(mc, oe, oe, strict, &mut |n| {
         let Some((has_mapent, age, root)) = me_get(mc, n, |e| (e.mapent.is_some(), e.age, e.mm_root)) else {
             return 1;
@@ -1503,7 +1664,7 @@ pub fn tree_mapent_umount_offsets(ap: &Ap, mc: &Mc, oe: u64) -> i32 {
         // triggers back.
         if is_mounted(&mp, MNTS_REAL) {
             info!(logopt, "unmounting dir = {}", mp);
-            if umount_ent_state(logopt, &mp, ap.lock().state) != 0 {
+            if umount_ent(ap, &mp) != 0 {
                 if tree_mapent_mount_offsets(ap, mc, oe, true) == 0 {
                     warn!(logopt, "failed to remount offset triggers");
                 }

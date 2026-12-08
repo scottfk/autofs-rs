@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::vm::{VmCase, check_vm};
+use common::vm::{VmCase, check_vm, check_vm_c_hangs};
 
 const NEEDS_VM: &str = "needs the root test VM (make vmcheck)";
 
@@ -560,16 +560,16 @@ fn daemon_restart_indirect() {
 #[test]
 #[ignore = "needs the root test VM (make vmcheck)"]
 fn daemon_restart_direct() {
-    // Not with a mounted multi-mount: C deadlocks reconnecting to one in a
-    // direct map (see QUIRKS.md, "Where the port differs").
+    // Over triggers with nothing mounted: C 5.2.0 deadlocks reconnecting to a
+    // mounted direct mount (daemon_restart_direct_mounted).
     check_vm(
         VmCase::new("d_restart_dir", "/- /etc/autofs/auto.d\n")
             .map("auto.d", &format!("{DMAP}{MDIR}"))
             .unordered_log()
             .steps(
-                "waitlog 'mounted trigger /mnt/mm'; quiet 0.5\ntrig /mnt/d1; waitlog 'mounted /mnt/d1'\n\
-                 trig /mnt/deep/er/d3; waitlog 'mounted /mnt/deep/er/d3'\nsnap\n\
+                "waitlog 'mounted trigger /mnt/mm'; quiet 0.5\nsnap\n\
                  restartd\nwaitlog 're-connected to mount /mnt/mm' 100; quiet 2\nsnap\n\
+                 trig /mnt/d1; waitlog 'mounted /mnt/d1'\ntrig /mnt/deep/er/d3; waitlog 'mounted /mnt/deep/er/d3'\n\
                  trig /mnt/d2/; waitlog 'mounted /mnt/d2'\ntrig /mnt/mm/in; waitlog 'mounted /mnt/mm/in'\nsnap\nstopd\n",
             ),
     );
@@ -577,18 +577,124 @@ fn daemon_restart_direct() {
 
 #[test]
 #[ignore = "needs the root test VM (make vmcheck)"]
-fn daemon_restart_multi_indirect() {
+fn daemon_restart_direct_mounted() {
+    // Over mounted direct mounts, a multi-mount's offset among them: C 5.2.0
+    // deadlocks at the first (cache_lookup_negative() takes the cache's write
+    // lock under mount_autofs_direct()'s read lock; QUIRKS.md, "Where the
+    // port differs"); the port reconnects them all.
+    check_vm_c_hangs(
+        VmCase::new("d_restart_dir_m", "/- /etc/autofs/auto.d\n")
+            .map("auto.d", &format!("{DMAP}{MDIR}"))
+            .unordered_log()
+            .steps(
+                "waitlog 'mounted trigger /mnt/mm'; quiet 0.5\ntrig /mnt/d1; waitlog 'mounted /mnt/d1'\n\
+                 trig /mnt/deep/er/d3; waitlog 'mounted /mnt/deep/er/d3'\ntrig /mnt/mm/in/; waitlog 'mounted /mnt/mm/in'\nsnap\n\
+                 restartd\nwaitlog 're-connected to mount /mnt/mm/in/deeper' 100; quiet 2\nsnap\n\
+                 trig /mnt/d2/; waitlog 'mounted /mnt/d2'\ntrig /mnt/mm/in/deeper/; waitlog 'mounted /mnt/mm/in/deeper'\n\
+                 snap\nstopd\n",
+            ),
+        "re-connected to mount /mnt/mm/in/deeper",
+    );
+}
+
+#[test]
+#[ignore = "needs the root test VM (make vmcheck)"]
+fn daemon_direct_entry_removed() {
+    // A mounted direct entry taken out of the map: once its mount expires,
+    // the trigger is detached and the entry deleted.
     check_vm(
+        VmCase::new("d_direct_removed", "/- /etc/autofs/auto.d --timeout=5\n")
+            .map("auto.d", DMAP)
+            .unordered_log()
+            .drop_lines(&EXPIRE_CYCLE)
+            .steps(
+                "waitlog 'mounted trigger /mnt/d1'; quiet 0.5\ntrig /mnt/d1; waitlog 'mounted /mnt/d1'\nsnap\n\
+                 printf '/mnt/d2 -fstype=bind :/etc/autofs\\n' > /etc/autofs/auto.d; quiet 2\n\
+                 sig HUP; waitlog 're-reading map for /-'; quiet 1\n\
+                 waitlog 'forcing umount of direct mount /mnt/d1' 200; quiet 1\nsnap\n\
+                 trig /mnt/d1; quiet 1\nsnap\nstopd\n",
+            ),
+    );
+}
+
+#[test]
+#[ignore = "needs the root test VM (make vmcheck)"]
+fn daemon_user_local_mount() {
+    // Mounts of local paths asked for by a user and by root: 5.2.0's child
+    // never gets the group lists (see QUIRKS.md), so neither opens the
+    // location first, and a bind onto an autofs mount isn't refused.
+    check_vm(
+        VmCase::new("d_user_local", "/mnt/a /etc/autofs/auto.a\n/mnt/c /etc/autofs/auto.c -browse\n")
+            .map("auto.a", "dep -fstype=bind :/mnt/c/k\nonto -fstype=bind :/mnt/c\nt -fstype=tmpfs :tmpfs\n")
+            .map("auto.c", "k -fstype=tmpfs :tmpfs\n")
+            .unordered_log()
+            .steps(
+                "waitlog 'mounted indirect on /mnt/c'; quiet 0.5\n\
+                 timeout 20 su -s /bin/sh nobody -c 'ls /mnt/a/dep' >/dev/null 2>&1; note \"user dep: $?\"\n\
+                 waitlog '\\(mounted\\|failed to mount\\) /mnt/a/dep'; quiet 0.5\nsnap\n\
+                 timeout 20 su -s /bin/sh nobody -c 'ls /mnt/a/t' >/dev/null 2>&1; note \"user t: $?\"\n\
+                 waitlog 'mounted /mnt/a/t'\n\
+                 trig /mnt/a/onto; waitlog '\\(mounted\\|failed to mount\\) /mnt/a/onto'; quiet 0.5\nsnap\nstopd\n",
+            ),
+    );
+}
+
+#[test]
+#[ignore = "needs the root test VM (make vmcheck)"]
+fn daemon_log_priority() {
+    // automount -l for the direct container (no device: -1) and for a
+    // top-level indirect mount, found without the submount search.
+    check_vm(
+        VmCase::new("d_logpri", "/mnt/a /etc/autofs/auto.a\n/- /etc/autofs/auto.d\n")
+            .map("auto.a", "k -fstype=tmpfs :tmpfs\n")
+            .map("auto.d", DMAP)
+            .unordered_log()
+            .steps(
+                "waitlog 'mounted trigger /mnt/d1'; quiet 0.5\n\
+                 $AUTOMOUNT -l 3 /- >> $C/out/steps 2>&1; note \"l /-: $?\"; quiet 0.5\n\
+                 $AUTOMOUNT -l 7 /mnt/a >> $C/out/steps 2>&1; note \"l /mnt/a: $?\"; quiet 0.5\n\
+                 trig /mnt/a/k; waitlog 'mounted /mnt/a/k'\ntrig /mnt/d1; waitlog 'mounted /mnt/d1'\nsnap\nstopd\n",
+            ),
+    );
+}
+
+#[test]
+#[ignore = "needs the root test VM (make vmcheck)"]
+fn daemon_log_priority_crash() {
+    // automount -l for a mount after one with something mounted: the
+    // submount search goes round that mount's own list until the stack runs
+    // out (QUIRKS.md), and the daemon dies.
+    check_vm(
+        VmCase::new("d_logpri_crash", "/mnt/a /etc/autofs/auto.a\n/mnt/b /etc/autofs/auto.a\n")
+            .map("auto.a", "k -fstype=tmpfs :tmpfs\n")
+            .unordered_log()
+            .steps(
+                "waitlog 'mounted indirect on /mnt/b'; quiet 0.5\ntrig /mnt/a/k; waitlog 'mounted /mnt/a/k'\n\
+                 $AUTOMOUNT -l 7 /mnt/b >> $C/out/steps 2>&1; note \"l /mnt/b: $?\"; quiet 2\n\
+                 kill -0 $PID 2>/dev/null; note \"alive: $?\"\nsnap\n",
+            ),
+    );
+}
+
+#[test]
+#[ignore = "needs the root test VM (make vmcheck)"]
+fn daemon_restart_multi_indirect() {
+    // A mounted multi-mount in an indirect map, like hydra's /net with a host
+    // mounted: C 5.2.0 deadlocks reconnecting its offsets (parse_mount()
+    // holds the cache's read lock, the offset's lookup wants the write lock;
+    // QUIRKS.md, "Where the port differs"); the port reconnects them.
+    check_vm_c_hangs(
         VmCase::new("d_restart_multi", "/mnt/a /etc/autofs/auto.a --timeout=3\n")
             .map("auto.a", MMAP)
             .unordered_log()
             .drop_lines(&EXPIRE_CYCLE)
             .steps(
                 "ready\ntrig /mnt/a/m; waitlog 'mounted /mnt/a/m'; quiet 0.5\ntrig /mnt/a/m/sub; waitlog 'mounted /mnt/a/m/sub'\nsnap\n\
-                 restartd\nwaitlog 're-connected to mount /mnt/a' 100; quiet 1\nsnap\n\
+                 restartd\nwaitlog 're-connected to mount /mnt/a/m/sub' 100; quiet 1\nsnap\n\
                  trig /mnt/a/m/a/b/; waitlog 'mounted /mnt/a/m/a/b'\nsnap\n\
                  waitlog 'umounting /mnt/a/m succeeded' 200; quiet 1.5\nsnap\nstopd\n",
             ),
+        "re-connected to mount /mnt/a/m/sub",
     );
 }
 
@@ -620,10 +726,12 @@ fn daemon_nfs_single_hosts() {
                 "auto.a",
                 "r ronda:/export/r\nr4 -fstype=nfs4,hard,nodev ronda:/\nlocal :/etc/autofs\nlh localhost:/etc\n\
                  lhro -ro localhost:/etc\nnob -nobind localhost:/etc\nnone nosuchhost:/x\nw tarn(3):/w\n\
-                 opts -vers=3,proto=tcp,port=2049,rsize=8192 ronda:/o\nsp -fstype=nfs \"ronda:/with space\"\n",
+                 opts -vers=3,proto=tcp,port=2049,rsize=8192 ronda:/o\nsp -fstype=nfs \"ronda:/with space\"\n\
+                 nos -nosymlink localhost:/etc\nneg -port=-5 ronda:/n\n",
             )
             .steps(
-                "ready\ntrig /mnt/a/r; waitlog 'mounted /mnt/a/r'\ntrig /mnt/a/r4; waitlog 'mounted /mnt/a/r4'\n\
+                "ready\ntrig /mnt/a/nos/; waitlog '/mnt/a/nos'\ntrig /mnt/a/neg; waitlog 'mounted /mnt/a/neg'\n\
+                 trig /mnt/a/r; waitlog 'mounted /mnt/a/r'\ntrig /mnt/a/r4; waitlog 'mounted /mnt/a/r4'\n\
                  trig /mnt/a/local/; waitlog 'mounted /mnt/a/local'\ntrig /mnt/a/lh/; waitlog 'mounted /mnt/a/lh'\n\
                  trig /mnt/a/lhro/; waitlog 'mounted /mnt/a/lhro'\ntrig /mnt/a/none; waitlog 'failed to mount /mnt/a/none'\n\
                  trig /mnt/a/w; waitlog 'mounted /mnt/a/w'\ntrig /mnt/a/opts; waitlog 'mounted /mnt/a/opts'\n\

@@ -394,7 +394,7 @@ fn open_map(path: &[u8]) -> Result<Stream, i32> {
         Ok(Ok(data)) => Ok(Stream { data, pos: 0, eof: false, err: false }),
         Ok(Err(_)) => Ok(Stream { data: Vec::new(), pos: 0, eof: false, err: true }),
         Err(e) => {
-            logerr!("open_fopen_r", "211", "failed to open file: {}", sys::strerror(e));
+            logerr!("open_fopen_r", "208", "failed to open file: {}", sys::strerror(e));
             Err(e)
         }
     }

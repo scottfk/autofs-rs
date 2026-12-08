@@ -121,7 +121,12 @@ impl MountMod for FakeMount {
 }
 
 /// The mount modules upstream's build has (`mount_*.so`, with the symlinks).
-const MOUNT_MODULES: [&[u8]; 10] =
+const MOUNT_MODULES: [&[u8]; 11] =
+    [b"nfs", b"nfs4", b"bind", b"generic", b"autofs", b"ext2", b"ext3", b"ext4", b"afs", b"changer", b"cifs"];
+
+/// The ones the test drivers replace with recorders (`mount_cifs` stays real,
+/// over the recording generic module).
+const FAKED_MOUNT_MODULES: [&[u8]; 10] =
     [b"nfs", b"nfs4", b"bind", b"generic", b"autofs", b"ext2", b"ext3", b"ext4", b"afs", b"changer"];
 
 /// The file a mount module name opens (the compatibility names are symlinks).
@@ -425,7 +430,7 @@ pub fn close_parse(m: Parse) -> i32 {
 
 /// `open_mount()`.
 pub fn open_mount(name: &[u8], err_prefix: Option<&[u8]>) -> Option<Box<dyn MountMod>> {
-    if FAKE_MOUNTS.load(std::sync::atomic::Ordering::Relaxed) && MOUNT_MODULES.contains(&cstr::c(name)) {
+    if FAKE_MOUNTS.load(std::sync::atomic::Ordering::Relaxed) && FAKED_MOUNT_MODULES.contains(&cstr::c(name)) {
         let n = mount_file_name(cstr::c(name));
         fake_log(&bfmt!("fake mount({}): init", n));
         return Some(Box::new(FakeMount { name: n.to_vec() }));
@@ -455,6 +460,7 @@ pub fn open_mount(name: &[u8], err_prefix: Option<&[u8]>) -> Option<Box<dyn Moun
             b"autofs" => modules::mount_autofs::mount_init().map(|m| Box::new(m) as Box<dyn MountMod>),
             b"ext2" | b"ext3" | b"ext4" => modules::mount_ext2::mount_init().map(|m| Box::new(m) as Box<dyn MountMod>),
             b"afs" => modules::mount_afs::mount_init().map(|m| Box::new(m) as Box<dyn MountMod>),
+            b"cifs" => modules::mount_cifs::mount_init().map(|m| Box::new(m) as Box<dyn MountMod>),
             _ => modules::mount_changer::mount_init().map(|m| Box::new(m) as Box<dyn MountMod>),
         };
         return match m {

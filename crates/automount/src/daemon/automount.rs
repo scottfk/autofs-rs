@@ -17,7 +17,7 @@ use crate::libautofs::macros;
 use crate::libautofs::mounts;
 use crate::sys;
 
-const VERSION: &[u8] = b"5.1.9";
+const VERSION: &[u8] = b"5.2.0";
 const PATH_MOUNT_NFS: &[u8] = b"/usr/bin/mount.nfs";
 
 /// `nfs_mount_uses_string_options`.
@@ -188,7 +188,7 @@ fn extract_version(start: &[u8]) -> Option<(u32, u32, u32)> {
 /// without a newline, so with `mount.nfs` as it is this returns 0.
 fn check_nfs_mount_version() -> u32 {
     let Ok((pr, pw)) = sys::pipe_cloexec() else {
-        logerr!("open_pipe", "161", "failed to open pipe: {}", sys::strerror(sys::errno()));
+        logerr!("open_pipe", "158", "failed to open pipe: {}", sys::strerror(sys::errno()));
         return u32::MAX;
     };
     let old = sys::block_all_signals();
@@ -442,10 +442,7 @@ pub fn main() {
                 if operands.len() == 3 { Some(operands[2].clone()) } else { None },
             ),
         };
-        // QUIRK: a master map name given as the third operand is ignored (both
-        // branches pass NULL).
-        let _ = &master_name;
-        let ml = master::master_new(None, timeout as u32, flags);
+        let ml = master::master_new(master_name.as_deref(), timeout as u32, flags);
         *master::MASTER_LIST.lock().unwrap() = Some(ml.clone());
         log::log_to_stderr();
         master_parse::master_init_scan();
@@ -475,10 +472,7 @@ const AUTOFS_SUPER_MAGIC: i64 = 0x0187;
 const PATH_MAX: usize = 4096;
 
 /// `rmdir_path()`: remove as much of `path` as lies in the autofs file system
-/// on `dev`.
-///
-/// QUIRK: when the last component is a symbolic link it's unlinked, but the
-/// call still fails.
+/// on `dev`. Components that are already gone are skipped.
 pub fn rmdir_path(ap: &std::sync::Arc<master::AutofsPoint>, path: &[u8], dev: u64) -> i32 {
     let logopt = ap.logopt();
     let path = cstr::c(path);
@@ -490,14 +484,39 @@ pub fn rmdir_path(ap: &std::sync::Arc<master::AutofsPoint>, path: &[u8], dev: u6
     let mut first = true;
     loop {
         let Some(st) = sys::lstat(&buf) else {
-            crit!(logopt, "rmdir_path", "lstat of {} failed", buf);
+            let e = sys::errno();
+            if e == libc::ENOENT {
+                info!(logopt, "ENOENT return from lstat of {}", buf);
+                first = false;
+                match cstr::strrchr(&buf, b'/') {
+                    Some(cp) if cp != 0 => {
+                        buf.truncate(cp);
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            crit!(logopt, "rmdir_path", "lstat of {} failed (errno {})", buf, e);
             return -1;
         };
         if st.st_dev != dev {
             return 0;
         }
         let Some(f_type) = sys::statfs_type(&buf) else {
-            error!(logopt, "rmdir_path", "could not stat fs of {}", buf);
+            let e = sys::errno();
+            if e == libc::ENOENT {
+                // C's message says lstat here too.
+                info!(logopt, "ENOENT return from lstat of {}", buf);
+                first = false;
+                match cstr::strrchr(&buf, b'/') {
+                    Some(cp) if cp != 0 => {
+                        buf.truncate(cp);
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            error!(logopt, "rmdir_path", "could not stat fs of {} (errno {})", buf, e);
             return -1;
         };
         if f_type != AUTOFS_SUPER_MAGIC {
@@ -510,6 +529,14 @@ pub fn rmdir_path(ap: &std::sync::Arc<master::AutofsPoint>, path: &[u8], dev: u6
                 if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
                     if sys::unlink(&buf) == -1 {
                         return -1;
+                    }
+                    first = false;
+                    match cstr::strrchr(&buf, b'/') {
+                        Some(cp) if cp != 0 => {
+                            buf.truncate(cp);
+                            continue;
+                        }
+                        _ => break,
                     }
                 } else {
                     crit!(
@@ -540,8 +567,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64};
 
 use crate::daemon::indirect;
-use crate::daemon::master::{AutofsPoint, LKP_INDIRECT, MOUNT_FLAG_DIR_CREATED, MOUNT_FLAG_GHOST, MOUNT_FLAG_NOBIND};
-use crate::daemon::state::{self, ST_INIT, ST_READMAP, ST_READY, ST_SHUTDOWN, ST_SHUTDOWN_FORCE, ST_SHUTDOWN_PENDING};
+use crate::daemon::master::{AutofsPoint, LKP_INDIRECT, MOUNT_FLAG_GHOST, MOUNT_FLAG_NOBIND};
+use crate::daemon::state::{self, ST_INIT, ST_READY, ST_SHUTDOWN};
 use crate::libautofs::alarm;
 use crate::libautofs::dev_ioctl;
 use crate::libautofs::log::LOGOPT_ANY;
@@ -799,53 +826,13 @@ pub fn count_mounts(_ap: &Arc<AutofsPoint>, path: &[u8], dev: u64) -> i32 {
     count
 }
 
-/// `check_rm_dirs()`.
-fn check_rm_dirs(ap: &Arc<AutofsPoint>, path: &[u8], incl: bool) {
-    let (submount, flags, st, ty) = {
-        let a = ap.lock();
-        (a.submount, a.flags, a.state, a.ty)
-    };
-    // A submount shutting down leaves its mount point directories in place.
-    if !incl && submount {
-        return;
-    }
-    if flags & MOUNT_FLAG_GHOST == 0 || matches!(st, ST_SHUTDOWN_PENDING | ST_SHUTDOWN_FORCE | ST_SHUTDOWN) {
-        rm_unwanted(ap, path, incl);
-    } else if flags & MOUNT_FLAG_GHOST != 0 && ty == LKP_INDIRECT {
-        rm_unwanted(ap, path, false);
-    }
-}
-
-/// `update_map_cache()`: purge entries kept for mounts in maps that are gone.
-fn update_map_cache(ap: &Arc<AutofsPoint>, path: &[u8]) {
-    let key: Vec<u8> = if ap.ty() == LKP_INDIRECT {
-        cstr::strrchr(path, b'/').map(|i| path[i + 1..].to_vec()).unwrap_or_default()
-    } else {
-        path.to_vec()
-    };
-    let entry = ap.entry();
-    let age = entry.lock().age;
-    for map in entry.maps() {
-        if age <= map.lock().age {
-            continue;
-        }
-        let mc = map.mc();
-        let mut c = mc.lock();
-        if let Some(p) = c.lookup_distinct(&key)
-            && c.get(p).ioctlfd == -1
-        {
-            c.delete(&key);
-        }
-    }
-}
-
 /// `umount_subtree_mounts()`.
 fn umount_subtree_mounts(ap: &Arc<AutofsPoint>, path: &[u8], is_autofs_fs: bool) -> i32 {
     let logopt = ap.logopt();
     let mut me = lookup::lookup_source_mapent(ap, path, true);
     if me.is_none() {
         let ind_key = cstr::strrchr(path, b'/').map(|i| path[i + 1..].to_vec()).unwrap_or_else(|| path.to_vec());
-        me = lookup::lookup_source_mapent(ap, &ind_key, false);
+        me = lookup::lookup_source_mapent(ap, &ind_key, true);
     }
     let mut is_mm_root = false;
     let mut left = 0;
@@ -895,15 +882,14 @@ fn umount_subtree_mounts(ap: &Arc<AutofsPoint>, path: &[u8], is_autofs_fs: bool)
     }
     if !is_mm_root && mounts::is_mounted(path, mounts::MNTS_REAL) {
         debug!(logopt, "umount_subtree_mounts", "unmounting dir = {}", path);
-        let st = ap.lock().state;
-        if mounts::umount_ent_state(logopt, path, st) != 0 {
+        if mounts::umount_ent(ap, path) != 0 {
             warn!(logopt, "could not umount dir {}", path);
             left += 1;
             return left;
         }
         // An external mount to umount too?
         if let Some(mnt) = mounts::mnts_find_amdmount(path) {
-            mounts::umount_amd_ext_mount(ap, &mnt.ext_mp.clone().unwrap_or_default());
+            mounts::umount_amd_ext_mount(ap, &mnt.ext_mp.clone().unwrap_or_default(), true);
             mounts::mnts_remove_amdmount(path);
         }
     }
@@ -941,24 +927,14 @@ pub fn umount_multi(ap: &Arc<AutofsPoint>, path: &[u8], incl: bool) -> i32 {
             }
         }
         if let Some(mnt) = mounts::mnts_find_amdmount(path) {
-            mounts::umount_amd_ext_mount(ap, &mnt.ext_mp.clone().unwrap_or_default());
+            mounts::umount_amd_ext_mount(ap, &mnt.ext_mp.clone().unwrap_or_default(), true);
             mounts::mnts_remove_amdmount(path);
         }
         mounts::mnts_remove_mount(path, mounts::MNTS_MOUNTED);
         return 0;
     }
     let is_autofs_fs = mounts::mnts_is_submount(path);
-    let left = umount_subtree_mounts(ap, path, is_autofs_fs);
-    // Delete detritus like unwanted mount points and symlinks.
-    let (dev, state) = {
-        let a = ap.lock();
-        (a.dev, a.state)
-    };
-    if left == 0 && state != ST_READMAP && count_mounts(ap, path, dev) == 0 {
-        update_map_cache(ap, path);
-        check_rm_dirs(ap, path, incl);
-    }
-    left
+    umount_subtree_mounts(ap, path, is_autofs_fs)
 }
 
 /// `umount_all()`.
@@ -1018,7 +994,7 @@ fn get_pkt(ap: &Arc<AutofsPoint>, pkt: &mut sys::AutofsV5Packet) -> i32 {
                 state::st_mutex_unlock();
                 continue;
             }
-            logerr!("get_pkt", "845", "poll failed: {}", sys::strerror(e));
+            logerr!("get_pkt", "781", "poll failed: {}", sys::strerror(e));
             return -1;
         }
         if revents & libc::POLLIN != 0 {
@@ -1089,7 +1065,7 @@ fn autofs_init_ap(ap: &Arc<AutofsPoint>) -> i32 {
             0
         }
         Err(e) => {
-            logerr!("open_pipe", "161", "failed to open pipe: {}", sys::strerror(e));
+            logerr!("open_pipe", "158", "failed to open pipe: {}", sys::strerror(e));
             crit!(ap.logopt(), "autofs_init_ap", "failed to create commumication pipe for autofs path {}", ap.path());
             -1
         }
@@ -1151,7 +1127,7 @@ fn become_daemon(program: &[u8], flags: u32) {
         log::open_log();
     } else {
         let Ok((r, w)) = sys::pipe_cloexec() else {
-            logerr!("open_pipe", "161", "failed to open pipe: {}", sys::strerror(sys::errno()));
+            logerr!("open_pipe", "158", "failed to open pipe: {}", sys::strerror(sys::errno()));
             log::eprint(&bfmt!("{}: failed to create start_pipefd.\n", program));
             sys::exit(0);
         };
@@ -1205,7 +1181,7 @@ fn become_daemon(program: &[u8], flags: u32) {
             Err(e) => {
                 logerr!(
                     "become_daemon",
-                    "1081",
+                    "1017",
                     "failed to write pid file {}: {}",
                     pf,
                     sys::strerror(e.raw_os_error().unwrap_or(0))
@@ -1338,7 +1314,7 @@ fn signal_handler(master: &Arc<master::Master>) {
                 do_hup_signal(master);
             }
             s => {
-                logerr!("signal_handler", "1347", "got unexpected signal {}!", s);
+                logerr!("signal_handler", "1288", "got unexpected signal {}!", s);
             }
         }
     }
@@ -1422,7 +1398,13 @@ fn handle_cmd_pipe_fifo_message(fd: i32) {
         debug!(LOGOPT_ANY, "handle_cmd_pipe_fifo_message", "devid id is expected to be a integer.");
         return;
     }
-    let Some(ap) = master::master_find_mapent_by_devid(&master::master_list(), devid as u64) else {
+    // The top level direct mount container has no real device id: -1.
+    let found = if devid == -1 {
+        master::master_find_mapent_by_path(&master::master_list(), b"/-")
+    } else {
+        master::master_find_mapent_by_devid(&master::master_list(), devid as u64)
+    };
+    let Some(ap) = found else {
         error!(LOGOPT_ANY, "handle_cmd_pipe_fifo_message", "can't locate autofs_point for device id {}.", devid);
         return;
     };
@@ -1465,11 +1447,17 @@ fn handle_cmd_pipe_fifo_message(fd: i32) {
 /// `set_log_priority()`: ask the running daemon, through its FIFO, to log for
 /// the mount at `path` at `priority`.
 fn set_log_priority(path: &[u8], priority: i32) -> i32 {
-    let (ret, devid) = dev_ioctl::mount_device(path, 0);
-    if ret == -1 || ret == 0 {
-        log::eprint(&bfmt!("Could not find device id for mount {}\n", path));
-        return -1;
-    }
+    // The top level direct mount container has no real device id: -1.
+    let devid = if cstr::eq(path, b"/-") {
+        u64::MAX
+    } else {
+        let (ret, devid) = dev_ioctl::mount_device(path, 0);
+        if ret == -1 || ret == 0 {
+            log::eprint(&bfmt!("Could not find device id for mount {}\n", path));
+            return -1;
+        }
+        devid
+    };
     if !(libc::LOG_EMERG..=libc::LOG_DEBUG).contains(&priority) {
         log::eprint(&bfmt!("Log priority {} is invalid.\n", priority));
         log::eprint(b"Please specify a number in the range 0-7.\n");
@@ -1524,7 +1512,7 @@ fn cmd_pipe_handler(program: Vec<u8>) {
                 continue;
             }
             CMD_PIPE_MUTEX.lock();
-            logerr!("cmd_pipe_handler", "1635", "poll failed: {}", sys::strerror(e));
+            logerr!("cmd_pipe_handler", "1589", "poll failed: {}", sys::strerror(e));
             break;
         }
         if revents & libc::POLLIN != 0 {
@@ -1562,11 +1550,10 @@ fn finish_cmd_pipe_handler() {
 /// `handle_mounts_cleanup()` (the master mutex held, released here).
 fn handle_mounts_cleanup(ap: &Arc<AutofsPoint>) {
     let master = master::master_list();
-    let (logopt, submount, path, flags) = {
+    let (logopt, submount, path) = {
         let a = ap.lock();
-        (a.logopt, a.submount, a.path.clone(), a.flags)
+        (a.logopt, a.submount, a.path.clone())
     };
-    let clean = !submount && path != b"/-" && flags & MOUNT_FLAG_DIR_CREATED != 0;
     if submount {
         // The submount is on its parent's submount and mounted lists.
         mounts::mnts_remove_submount(&path);
@@ -1577,10 +1564,8 @@ fn handle_mounts_cleanup(ap: &Arc<AutofsPoint>) {
     }
     // Don't signal the handler if that was done already.
     let pending = !master.lock().completed.is_empty();
+    // The mount point directory went with the umount (umount_autofs_indirect()).
     info!(logopt, "shut down path {}", path);
-    if clean && sys::rmdir(&path) == -1 {
-        warn!(logopt, "failed to remove dir {}: {}", path, sys::strerror(sys::errno()));
-    }
     let entry = ap.entry();
     master::master_remove_mapent(&master, &entry);
     entry.source_unlock();
@@ -1725,19 +1710,19 @@ pub fn run_daemon(
     );
     dev_ioctl::init_ioctl_ctl();
     if !start_cmd_pipe_handler(program) {
-        logerr!("main", "2651", "{}: failed to create command pipe handler thread!", program);
+        logerr!("main", "2591", "{}: failed to create command pipe handler thread!", program);
         write_start_status(1);
         crate::daemon::flag::release_flag_file();
         sys::exit(1);
     }
     if !alarm::alarm_start_handler() {
-        logerr!("main", "2663", "{}: failed to create alarm handler thread!", program);
+        logerr!("main", "2603", "{}: failed to create alarm handler thread!", program);
         write_start_status(1);
         crate::daemon::flag::release_flag_file();
         sys::exit(1);
     }
     if !state::st_start_handler() {
-        logerr!("main", "2675", "{}: failed to create FSM handler thread!", program);
+        logerr!("main", "2615", "{}: failed to create FSM handler thread!", program);
         write_start_status(1);
         crate::daemon::flag::release_flag_file();
         sys::exit(1);
