@@ -1,6 +1,7 @@
 # Copyright 1999-2026 Gentoo Authors
 # Distributed under the terms of the GNU General Public License v2
 # 20261129 - Created by Claude (claude.ai, Anthropic) - scottfk
+# 20261208 - Pin by masking net-fs/autofs::gentoo instead of a version - Claude - scottfk
 
 # net-fs/autofs 5.1.9 with automount replaced by autofs-rs's (a
 # strict-compatibility Rust port, built live from git).  The port has the
@@ -8,9 +9,9 @@
 # libautofs.so are not installed (see QUIRKS.md).  Everything else is
 # net-fs/autofs-5.1.9-r2, built and installed as that ebuild does it: man
 # pages, the init script, autofs.conf, auto.master and the sample maps.
-# autofs-rs ports 5.1.9 only; pin it with a package.mask of
-# >net-fs/autofs-5.1.9_p9999.  To go back to C:
-# emerge -1 =net-fs/autofs-5.1.9-r2, or from a binary package made with
+# autofs-rs ports 5.1.9 only; keep Gentoo's builds out with a
+# package.mask of net-fs/autofs::gentoo.  To go back to C, remove that
+# mask, then emerge -1 =net-fs/autofs-5.1.9-r2, or from a binary package made with
 # quickpkg: emerge -1K --getbinpkg=n =net-fs/autofs-5.1.9-r2 (a quickpkg is
 # unsigned: with FEATURES=binpkg-request-signature, add
 # FEATURES=-binpkg-request-signature for this emerge).  Then restart autofs.
@@ -182,7 +183,8 @@ pkg_postinst() {
 	elog "${EROOT}/usr/share/doc/${PF}/autofs-rs/QUIRKS.md*."
 	elog "A running automount keeps the old program until autofs is restarted"
 	elog "(rc-service autofs restart)."
-	elog "To go back, emerge the C release: emerge -1 =net-fs/autofs-5.1.9-r2"
+	elog "To go back, remove any package.mask of net-fs/autofs::gentoo and"
+	elog "emerge the C release: emerge -1 =net-fs/autofs-5.1.9-r2"
 	elog "(or emerge -1K --getbinpkg=n =net-fs/autofs-5.1.9-r2 from a quickpkg,"
 	elog "with FEATURES=-binpkg-request-signature if binary packages must be signed),"
 	elog "then restart autofs again."
