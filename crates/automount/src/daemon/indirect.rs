@@ -258,8 +258,10 @@ pub fn umount_autofs_indirect(ap: &Arc<AutofsPoint>) -> i32 {
     // The kernel end of the pipe went with the super block.
     close_mount_fds(ap);
     info!(logopt, "umounting indirect mount {} succeeded", path);
-    if ap.lock().submount {
-        automount::rm_unwanted(ap, &path, true);
+    // QUIRK: a browsable point keeps the directory the daemon made for it.
+    let flags = ap.lock().flags;
+    if flags & MOUNT_FLAG_DIR_CREATED != 0 && flags & MOUNT_FLAG_GHOST == 0 && sys::rmdir(&path) == -1 {
+        warn!(logopt, "failed to remove dir {}: {}", path, sys::strerror(sys::errno()));
     }
     0
 }
@@ -274,6 +276,12 @@ pub fn expire_proc_indirect(ap: Arc<AutofsPoint>, how: u32, hs: &Handshake) {
     let mnts = mounts::mnts_get_expire_list(&ap);
     if !mnts.is_empty() {
         for mnt in &mnts {
+            // No need to check "nounmount" amd mounts.
+            if mnt.flags & mounts::MNTS_AMD_MOUNT != 0
+                && mnt.amd_flags & crate::modules::amd_parse::AMD_MOUNT_OPT_NOUNMOUNT != 0
+            {
+                continue;
+            }
             if mnt.flags & (MNTS_AUTOFS | MNTS_OFFSET) != 0 {
                 if mnt.flags & MNTS_AUTOFS != 0 {
                     let st = ap.lock().state;
@@ -374,7 +382,7 @@ pub fn expire_proc_indirect(ap: Arc<AutofsPoint>, how: u32, hs: &Handshake) {
     }
     let (mut count, mut submnts) = (0, 0);
     for mnt in mounts::mnts_get_expire_list(&ap) {
-        if mnt.flags & MNTS_AUTOFS == 0 {
+        if mnt.flags & (MNTS_AUTOFS | MNTS_OFFSET) == 0 {
             count += 1;
         } else if mnt.flags & MNTS_INDIRECT != 0 {
             submnts += 1;
@@ -478,6 +486,7 @@ fn do_mount_indirect(mut mt: Pending, hs: Arc<Handshake>) {
         && !(st.st_mode & libc::S_IFMT == libc::S_IFDIR && st.st_dev == mt.dev)
     {
         error!(logopt, "do_mount_indirect", "indirect trigger not valid or already mounted {}", buf);
+        mt.status = -libc::EINVAL;
         mount_send_status(&mt);
         return;
     }

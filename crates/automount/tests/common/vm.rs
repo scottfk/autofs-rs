@@ -440,6 +440,40 @@ pub fn run_vm(case: &VmCase, imp: &str) -> VmOutcome {
 }
 
 /// Run the case with both implementations and compare; the C outcome.
+/// For a restart over mounts that C 5.2.0 deadlocks reconnecting (QUIRKS.md,
+/// "Where the port differs"): C must hang waiting for `reconnected` (and not
+/// stop at `SIGTERM`), and the port must reconnect, find the same mounts as
+/// before the restart, and finish its steps. Returns the port's outcome.
+pub fn check_vm_c_hangs(case: VmCase, reconnected: &str) -> VmOutcome {
+    let c = run_vm(&case, "c");
+    let r = run_vm(&case, "r");
+    assert!(
+        c.steps.contains(&format!("timeout waiting for {reconnected}")) && c.steps.contains("daemon did not stop"),
+        "{}: C no longer hangs at the restart:\n{}",
+        case.name,
+        c.steps
+    );
+    assert_eq!(r.status, "exit 0", "{}: port status\n{}", case.name, r.steps);
+    assert!(
+        !r.steps.contains("timeout waiting") && !r.steps.contains("daemon exited") && !r.steps.contains("did not stop"),
+        "{}: port steps\n{}",
+        case.name,
+        r.steps
+    );
+    // The first two snapshots: before the restart and after reconnecting.
+    let snaps: Vec<Vec<&str>> = r
+        .steps
+        .split("\n--\n")
+        .map(|b| {
+            b.lines().filter(|l| l.contains(" autofs ") || l.starts_with("tmpfs ") || l.contains(" --bind")).collect()
+        })
+        .collect();
+    assert!(snaps.len() >= 2, "{}: port steps\n{}", case.name, r.steps);
+    assert_eq!(snaps[0], snaps[1], "{}: mounts before and after the restart", case.name);
+    assert!(!snaps[0].is_empty(), "{}: nothing mounted before the restart", case.name);
+    r
+}
+
 pub fn check_vm(case: VmCase) -> VmOutcome {
     let mut c = run_vm(&case, "c");
     let mut r = run_vm(&case, "r");

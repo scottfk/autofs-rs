@@ -567,7 +567,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64};
 
 use crate::daemon::indirect;
-use crate::daemon::master::{AutofsPoint, LKP_INDIRECT, MOUNT_FLAG_DIR_CREATED, MOUNT_FLAG_GHOST, MOUNT_FLAG_NOBIND};
+use crate::daemon::master::{AutofsPoint, LKP_INDIRECT, MOUNT_FLAG_GHOST, MOUNT_FLAG_NOBIND};
 use crate::daemon::state::{self, ST_INIT, ST_READY, ST_SHUTDOWN};
 use crate::libautofs::alarm;
 use crate::libautofs::dev_ioctl;
@@ -1398,7 +1398,13 @@ fn handle_cmd_pipe_fifo_message(fd: i32) {
         debug!(LOGOPT_ANY, "handle_cmd_pipe_fifo_message", "devid id is expected to be a integer.");
         return;
     }
-    let Some(ap) = master::master_find_mapent_by_devid(&master::master_list(), devid as u64) else {
+    // The top level direct mount container has no real device id: -1.
+    let found = if devid == -1 {
+        master::master_find_mapent_by_path(&master::master_list(), b"/-")
+    } else {
+        master::master_find_mapent_by_devid(&master::master_list(), devid as u64)
+    };
+    let Some(ap) = found else {
         error!(LOGOPT_ANY, "handle_cmd_pipe_fifo_message", "can't locate autofs_point for device id {}.", devid);
         return;
     };
@@ -1441,11 +1447,17 @@ fn handle_cmd_pipe_fifo_message(fd: i32) {
 /// `set_log_priority()`: ask the running daemon, through its FIFO, to log for
 /// the mount at `path` at `priority`.
 fn set_log_priority(path: &[u8], priority: i32) -> i32 {
-    let (ret, devid) = dev_ioctl::mount_device(path, 0);
-    if ret == -1 || ret == 0 {
-        log::eprint(&bfmt!("Could not find device id for mount {}\n", path));
-        return -1;
-    }
+    // The top level direct mount container has no real device id: -1.
+    let devid = if cstr::eq(path, b"/-") {
+        u64::MAX
+    } else {
+        let (ret, devid) = dev_ioctl::mount_device(path, 0);
+        if ret == -1 || ret == 0 {
+            log::eprint(&bfmt!("Could not find device id for mount {}\n", path));
+            return -1;
+        }
+        devid
+    };
     if !(libc::LOG_EMERG..=libc::LOG_DEBUG).contains(&priority) {
         log::eprint(&bfmt!("Log priority {} is invalid.\n", priority));
         log::eprint(b"Please specify a number in the range 0-7.\n");
@@ -1538,11 +1550,10 @@ fn finish_cmd_pipe_handler() {
 /// `handle_mounts_cleanup()` (the master mutex held, released here).
 fn handle_mounts_cleanup(ap: &Arc<AutofsPoint>) {
     let master = master::master_list();
-    let (logopt, submount, path, flags) = {
+    let (logopt, submount, path) = {
         let a = ap.lock();
-        (a.logopt, a.submount, a.path.clone(), a.flags)
+        (a.logopt, a.submount, a.path.clone())
     };
-    let clean = !submount && path != b"/-" && flags & MOUNT_FLAG_DIR_CREATED != 0;
     if submount {
         // The submount is on its parent's submount and mounted lists.
         mounts::mnts_remove_submount(&path);
@@ -1553,10 +1564,8 @@ fn handle_mounts_cleanup(ap: &Arc<AutofsPoint>) {
     }
     // Don't signal the handler if that was done already.
     let pending = !master.lock().completed.is_empty();
+    // The mount point directory went with the umount (umount_autofs_indirect()).
     info!(logopt, "shut down path {}", path);
-    if clean && sys::rmdir(&path) == -1 {
-        warn!(logopt, "failed to remove dir {}: {}", path, sys::strerror(sys::errno()));
-    }
     let entry = ap.entry();
     master::master_remove_mapent(&master, &entry);
     entry.source_unlock();

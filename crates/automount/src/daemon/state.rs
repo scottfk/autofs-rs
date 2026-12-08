@@ -108,15 +108,16 @@ pub fn expire_cleanup(ec: &ExpireCleanup) {
     let ap = &ec.ap;
     let success = ec.status;
     let mut next = ST_INVAL;
+    let mut need_alarm = false;
     st_mutex_lock();
     let (logopt, path) = (ap.logopt(), ap.path());
     debug!(logopt, "expire_cleanup", "got thid {} path {} stat {}", thid, path, success);
     if thid == ap.lock().exp_thread {
         ap.lock().exp_thread = 0;
         let st = state_of(ap);
-        let (submount, ioctlfd, shutdown, runfreq) = {
+        let (submount, ioctlfd, shutdown) = {
             let a = ap.lock();
-            (a.submount, a.ioctlfd, a.shutdown, a.exp_runfreq)
+            (a.submount, a.ioctlfd, a.shutdown)
         };
         match st {
             ST_EXPIRE | ST_PRUNE | ST_READY => {
@@ -131,7 +132,7 @@ pub fn expire_cleanup(ec: &ExpireCleanup) {
                         done = true;
                     }
                     if !done && st == ST_EXPIRE {
-                        alarm::conditional_alarm_add(ap, runfreq);
+                        need_alarm = true;
                     }
                 }
                 if !done {
@@ -144,7 +145,7 @@ pub fn expire_cleanup(ec: &ExpireCleanup) {
                 match dev_ioctl::askumount(logopt, ioctlfd) {
                     Ok(idle) if idle == 0 && !shutdown => {
                         next = ST_READY;
-                        alarm::conditional_alarm_add(ap, runfreq);
+                        need_alarm = true;
                     }
                     // ENABLE_IGNORE_BUSY_MOUNTS.
                     _ => next = ST_SHUTDOWN,
@@ -162,14 +163,24 @@ pub fn expire_cleanup(ec: &ExpireCleanup) {
         st_add_task_locked(ap, next);
     }
     st_mutex_unlock();
+    // The alarm, outside the state mutex.
+    if need_alarm {
+        let rf = ap.lock().exp_runfreq;
+        alarm::conditional_alarm_add(ap, rf);
+    }
 }
 
 /// `st_ready()`.
 fn st_ready(ap: &AutofsPoint) -> bool {
     debug!(ap.logopt(), "st_ready", "st_ready(): state = {} path {}", state_of(ap), ap.path());
-    let mut a = ap.lock();
-    a.shutdown = false;
-    a.state = ST_READY;
+    {
+        let mut a = ap.lock();
+        a.shutdown = false;
+        a.state = ST_READY;
+    }
+    // Poke the state machine.
+    SIGNALED.store(true, std::sync::atomic::Ordering::SeqCst);
+    COND.signal();
     true
 }
 
@@ -287,6 +298,8 @@ fn do_readmap(ap: Arc<AutofsPoint>, now: i64, hs: Arc<Handshake>) {
                 a.ioctlfd
             };
             dev_ioctl::timeout(ioctlfd, timeout);
+            let path = ap.path();
+            crate::libautofs::mounts::update_mounted_mounts_timeout(&ap, &path);
             lookup::lookup_prune_cache(&ap, now);
             lookup::lookup_ghost(&ap);
         } else {
@@ -332,13 +345,7 @@ fn do_readmap_mount(
     let master_line = map.lock().master_line as i64;
     if age < now || ne_age.is_some_and(|a| master_line > a) {
         // The entry may still be in another map: if so, it takes the mount.
-        let mut valid = lookup::lookup_source_valid_mapent(ap, &key, true);
-        if let Some((vmc, _)) = &valid
-            && Arc::ptr_eq(vmc, mc)
-        {
-            // Removed from this cache: pruned later.
-            valid = None;
-        }
+        let valid = lookup::lookup_source_valid_mapent(ap, &key, true, now);
         if let Some((vmc, _)) = valid {
             debug!(logopt, "do_readmap_mount", "updating cache entry for valid direct trigger {}", key);
             let (dev, ino) = {
@@ -366,8 +373,8 @@ fn do_readmap_mount(
                     c.get_mut(p).ioctlfd = -1;
                 }
             }
-            // cache_set_ino_index(vmc, me): the old entry, indexed in the
-            // valid entry's cache.
+            // Same path: the valid entry gets the device and inode, and is
+            // indexed by them.
             {
                 let mut c = vmc.lock();
                 if let Some(vp) = c.lookup_distinct(&key) {
@@ -509,8 +516,6 @@ pub fn st_add_task_locked(ap: &Arc<AutofsPoint>, state: i32) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     if state == ST_READY {
         st_ready(ap);
-        SIGNALED.store(true, SeqCst);
-        COND.signal();
         return true;
     }
     let cur = state_of(ap);

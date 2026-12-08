@@ -45,7 +45,7 @@ included: replicated locations, proximity, and the probe that picks the servers 
 daemon's export lists), and NIS maps (libnsl's YP client, bound through binding files or
 ypbind). Everything matches C, byte for byte in some 300 differential cases on the host
 (malformed, huge and garbage maps and configuration files, hostile keys and program maps
-among them) and in 66 daemon tests run as root on the test VM (hostile export lists, NIS
+among them) and in 71 daemon tests run as root on the test VM (hostile export lists, NIS
 answers, rpcbind and ping replies, keys walked into mount points, signal and expiry races,
 and descriptor and thread exhaustion among them), and a rehearsal against a real NFS
 server on the second test VM. A Gentoo ebuild (`contrib/gentoo`,
@@ -56,15 +56,18 @@ as C did, and the VM went back to C through a binary package.
 The plan and its status live in the [roadmap](#roadmap) below, which is updated as each
 step lands.
 
-**Gentoo update to `net-fs/autofs-5.2.0` (in progress, issue #14):** the reference is
-now autofs 5.2.0 and the ebuild is `net-fs/autofs-5.2.0_p9999`. Ported so far: the
-library, amd (per-mount `umount`, `nounmount` and `utimeout` options), `mount_cifs`,
-`-hosts` and the host-tier tests; the daemon's 5.2.0 changes (direct and indirect
-mounts, expiry, `spawn.c`, `mount_nfs.c`, the master map) are still to do, so the
-statements above about the daemon describe 5.1.9 until they land.
+**Gentoo update to `net-fs/autofs-5.2.0` (done, issue #14, PR #15):** the reference is
+now autofs 5.2.0 and the ebuild is `net-fs/autofs-5.2.0_p9999`. Everything 5.2.0
+changed is ported, and all of the above holds for it: the library, amd (per-mount
+`umount`, `nounmount` and `utimeout` options), `mount_cifs`, `-hosts`, and the daemon
+(direct and indirect mounts, expiry, `spawn.c`, `mount_nfs.c`, the master map). Now 71
+daemon tests on the test VM. One exception to byte-for-byte: unpatched 5.2.0 dies at the
+first mount from any map without a type (`SIGSEGV`), so the port carries upstream's fix,
+and the reference is built with it too (see [QUIRKS.md](QUIRKS.md), "Where the port
+differs").
 
-The reference is the `autofs-5.2.0` release tarball, with no Gentoo patches, built as
-`net-fs/autofs-5.2.0` builds it
+The reference is the `autofs-5.2.0` release tarball, with no Gentoo patches but
+upstream's map type fix (`tools/patches/`), built as `net-fs/autofs-5.2.0` builds it
 ([tools/build-reference.sh](tools/build-reference.sh)), against the system libtirpc 1.3.7
 and libnsl:
 
@@ -252,11 +255,17 @@ comes in two tiers:
 
 Gentoo updates (the reference follows Gentoo's `net-fs/autofs` ebuild):
 
-- **autofs 5.2.0 (in progress, issue #14):** reference and tooling moved
+- **autofs 5.2.0 (done, issue #14, PR #15):** reference and tooling moved
   (`tools/GENTOO_EBUILD`, `tools/REFERENCE_TAG`, `tools/build-reference.sh`), the ebuild
   renamed to `net-fs/autofs-5.2.0_p9999` without the c99 patch (upstream has it), the
   library, amd, `mount_cifs` and `-hosts` changes ported with host-tier tests, and four
-  quirks 5.2.0 fixed removed from QUIRKS.md. To do: the daemon changes, then the VM tier.
+  quirks 5.2.0 fixed removed from QUIRKS.md. Then the daemon changes, with new VM tests
+  (`-l` for `/-` and the submount search crash, user-requested local mounts, a direct
+  entry removed while mounted, NFS `nosymlink` and negative ports) and four new quirks;
+  upstream's fix for 5.2.0's crash on maps without a type (ae95ab89) is carried and
+  applied to the reference (upstream's 5.2.1, released 2026-12-08, is exactly 5.2.0 plus
+  that fix). C 5.2.0 now deadlocks restarting over any mounted direct mount or
+  multi-mount; the port reconnects (QUIRKS.md, "Where the port differs"). 71/71 VM tests.
 
 Open questions, to settle in the phase where they come up:
 

@@ -856,7 +856,15 @@ pub fn master_parse_entry(buffer: &[u8], _default_timeout: u32, logging: u32, ag
         ap.lock().flags |= master::MOUNT_FLAG_AMD_CACHE_ALL;
     }
     let argv = v.local_argv.clone().unwrap_or_default();
-    let source = master::master_add_map_source(&entry, v.ty.as_deref(), format.as_deref(), age, &argv);
+    // An entry that's already there reuses its map source (taking a
+    // reference); otherwise one is added.
+    let source = match new {
+        None => master::master_get_map_source(&entry, v.ty.as_deref(), format.as_deref(), &argv).inspect(|s| {
+            s.lock().age = age;
+        }),
+        Some(_) => None,
+    }
+    .unwrap_or_else(|| master::master_add_map_source(&entry, v.ty.as_deref(), format.as_deref(), age, &argv));
     master::set_exp_timeout(&ap, Some(&source), timeout);
     source.lock().master_line = lineno;
     entry.lock().age = age;

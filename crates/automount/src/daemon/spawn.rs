@@ -29,12 +29,14 @@ fn open_pipe() -> Option<(sys::Fd, sys::Fd)> {
     }
 }
 
-/// `timed_read()`: the bytes read, 0 at the end, `-ETIMEDOUT` or -1.
+/// `timed_read()`: the bytes read, 0 at the end, `-ETIMEDOUT` (a poll that
+/// timed out or was interrupted), `-errno` or -1.
 fn timed_read(fd: sys::Fd, buf: &mut [u8], time: i32) -> isize {
     let timeout = if time != -1 { if time >= (i32::MAX - 1) / 1000 { i32::MAX - 1 } else { time * 1000 } } else { -1 };
     let (r, revents) = sys::poll_in(fd, timeout);
     if r <= 0 {
-        return if r == 0 { -(libc::ETIMEDOUT as isize) } else { r as isize };
+        let e = sys::errno();
+        return if r == 0 || e == libc::EINTR { -(libc::ETIMEDOUT as isize) } else { -(e as isize) };
     }
     if revents & (libc::POLLIN | libc::POLLHUP) == libc::POLLHUP {
         return 0;
@@ -48,6 +50,49 @@ fn timed_read(fd: sys::Fd, buf: &mut [u8], time: i32) -> isize {
     }
 }
 
+/// What `do_spawn()`'s child does for a local-path location (a bind, loop or
+/// local file system mount, which may depend on another mount): as the user
+/// that asked for the mount, it opens the location to trigger that mount.
+/// Nothing for a request by root or without user variables.
+///
+/// QUIRK: the group lists come from `getgrouplist()` asked for a count with
+/// room for none, which returns -1 (glibc's "too many"), so the child only
+/// warns "failed to get saved groups count" and runs the program: the
+/// location is never opened and a bind onto an autofs mount isn't refused.
+fn open_prep(argv: &[Vec<u8>], loc: &[u8]) -> ChildPrep {
+    let Some(t) = mounts::tsv() else { return ChildPrep::None };
+    let Some(user) = t.user.as_deref().filter(|_| t.uid != 0) else { return ChildPrep::None };
+    let warn = |w: &str| ChildPrep::Warn(format!("warning: {w}\n").into_bytes());
+    let Some((pw_name, _)) = sys::getpwuid(sys::getuid()) else {
+        return warn("getpwuid: can't get current username");
+    };
+    let (r, nsaved, _) = sys::getgrouplist(&pw_name, sys::getgid(), 0);
+    if r == -1 {
+        return warn("getgrouplist: failed to get saved groups count");
+    }
+    let (r, _, saved_groups) = sys::getgrouplist(&pw_name, sys::getgid(), nsaved);
+    if r == -1 {
+        return warn("getgrouplist: failed to get saved groups");
+    }
+    let (r, n, _) = sys::getgrouplist(user, t.gid, 0);
+    if r == -1 {
+        return warn("getgrouplist: failed to get groups count");
+    }
+    let (r, _, groups) = sys::getgrouplist(user, t.gid, n);
+    if r == -1 {
+        return warn("getgrouplist: failed to get groups");
+    }
+    let is_bind = argv.iter().any(|a| a == b"--bind");
+    ChildPrep::OpenLocation {
+        is_bind_to_autofs: is_bind && mounts::is_mounted(loc, MNTS_AUTOFS),
+        loc: loc.to_vec(),
+        euid: t.uid,
+        egid: t.gid,
+        groups,
+        saved_groups,
+    }
+}
+
 /// `do_spawn()`: the child's wait status, or -1.
 fn do_spawn(logopt: u32, wait: u32, options: u32, prog: &[u8], argv: &[Vec<u8>]) -> i32 {
     let Some((pr, pw)) = open_pipe() else { return -1 };
@@ -55,9 +100,7 @@ fn do_spawn(logopt: u32, wait: u32, options: u32, prog: &[u8], argv: &[Vec<u8>])
     // What to mount must always be second last.
     let loc = argv.len();
     let prep = if loc > 3 && options & SPAWN_OPT_OPEN != 0 && argv[loc - 2].first() == Some(&b'/') {
-        let l = argv[loc - 2].clone();
-        let is_bind = argv.iter().any(|a| a == b"--bind");
-        ChildPrep::OpenLocation { is_bind_to_autofs: is_bind && mounts::is_mounted(&l, MNTS_AUTOFS), loc: l }
+        open_prep(argv, &argv[loc - 2])
     } else {
         ChildPrep::None
     };

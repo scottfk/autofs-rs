@@ -988,7 +988,7 @@ fn do_host_mount(ap: &Arc<AutofsPoint>, name: &[u8], entry: &mut AmdEntry, sourc
         if !cstr::eq(name, &rhost) {
             entry.path = Some(bfmt!("{}/{}", ap.path(), rhost));
             // An mnt_list entry for the updated path.
-            match mounts::mnts_add_amdmount(entry) {
+            match mounts::mnts_add_amdmount(ap, entry) {
                 Some(mp) => mnt = Some(mp),
                 None => {
                     error!(logopt, "do_host_mount", "parse(amd): failed to update mount mnt_list entry");
@@ -1419,7 +1419,7 @@ impl ParseAmd {
             normalize_sublink(logopt, &mut this);
             update_prefix(ap, &mut this, name);
             dequote_entry(logopt, &mut this);
-            let Some(mnt_mp) = mounts::mnts_add_amdmount(&this) else {
+            let Some(mnt_mp) = mounts::mnts_add_amdmount(ap, &this) else {
                 error!(logopt, "parse_mount", "parse(amd): failed to add mount to mnt_list");
                 break;
             };

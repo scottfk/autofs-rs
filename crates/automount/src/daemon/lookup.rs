@@ -442,11 +442,13 @@ fn make_fullpath(ap: &Arc<AutofsPoint>, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `lookup_source_valid_mapent()`: the first entry for `key` in a map source
-/// read since the master map entry changed.
+/// read since the master map entry changed, that a map read at `age` (or
+/// later) saw.
 pub fn lookup_source_valid_mapent(
     ap: &Arc<AutofsPoint>,
     key: &[u8],
     distinct: bool,
+    age: i64,
 ) -> Option<(Arc<crate::libautofs::cache::Cache>, crate::libautofs::cache::Pos)> {
     let entry = ap.entry();
     let eage = entry.lock().age;
@@ -457,7 +459,9 @@ pub fn lookup_source_valid_mapent(
         let mc = map.mc();
         let p = {
             let c = mc.lock();
-            if distinct { c.lookup_distinct(key) } else { c.lookup(key) }
+            // Valid: seen by the map read of `age` or later.
+            let p = if distinct { c.lookup_distinct(key) } else { c.lookup(key) };
+            p.filter(|&p| c.get(p).age >= age)
         };
         if let Some(p) = p {
             return Some((mc, p));
@@ -521,14 +525,7 @@ pub fn lookup_prune_one_cache(ap: &Arc<AutofsPoint>, mc: &Arc<crate::libautofs::
         };
         // Another valid entry for the key takes the mount (or this is just
         // a stale indirect entry).
-        let mut valid = lookup_source_valid_mapent(ap, &key, true);
-        if let Some((vmc, vp)) = &valid
-            && Arc::ptr_eq(vmc, mc)
-        {
-            debug!(logopt, "lookup_prune_one_cache", "removed map entry detected, mark negative");
-            vmc.lock().get_mut(*vp).mapent = None;
-            valid = None;
-        }
+        let valid = lookup_source_valid_mapent(ap, &key, true, age);
         if valid.is_none() && crate::libautofs::mounts::is_mounted(&path, MNTS_REAL) {
             debug!(logopt, "lookup_prune_one_cache", "prune postponed, {} mounted", path);
             cur = mc.lock().enumerate(Some(p));
