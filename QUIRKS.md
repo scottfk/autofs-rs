@@ -1,7 +1,7 @@
 # Upstream quirks, kept on purpose
 
 autofs-rs reproduces autofs **5.2.0** (libtirpc 1.3.7 and glibc),
-as Gentoo builds it, exactly, including behavior that looks like a bug. Each item here is
+as Gentoo builds it (`net-fs/autofs-5.2.0-r1`), exactly, including behavior that looks like a bug. Each item here is
 marked `QUIRK` in the source, or described where the code follows C step by step. Fixing
 one is a deliberate, separate change (ideally upstream as well), not something to slip
 into the port. Quirks of the shared `tirpc` crate are listed in rpcbind-rs's QUIRKS.md.
@@ -192,5 +192,4 @@ The last section lists where the port can't or doesn't follow C, and why.
 | "error 0x%d getting portmap client" and "error 0x%d getting service port" have no argument for their `%d`, so C prints whatever a register held; the port prints the status. | Undefined behavior. |
 | A bracketed host (`[addr]:/path`) that's neither numeric nor found makes C `free()` a pointer one byte into its copy of the name, and glibc aborts; the port logs the failed lookup and goes on to the next host. | An invalid `free()`. |
 | When a host name can't be looked up and there's no address, C goes on to call through a NULL client (`rpc_portmap_getport()`, `rpc_ping_proto()`: `create_client()` returns `getaddrinfo()`'s positive error, which the callers take for success); the port fails the call (`-EIO`). | A NULL pointer call. |
-| Maps with no type (`/mnt/a /etc/autofs/auto.a`, the usual case) work. Unpatched 5.2.0 checks after every mount whether the map is a `hosts` map with `strcmp()` on the type, which is NULL for them, and dies (`SIGSEGV`, exit 139) at the first mount. The port carries upstream's fix (ae95ab89, "fix map type check when reading master map"), and `tools/build-reference.sh` applies the same patch (`tools/patches/`) to the reference so the comparisons stay meaningful. | An upstream crash, fixed upstream after 5.2.0; the Rust port has the fix, by the user's decision. Upstream released it as autofs 5.2.1 (2026-12-08: 5.2.0 plus this fix only); Gentoo's `net-fs/autofs-5.2.0` doesn't have it. |
 | A panic (a path not ported yet) aborts the daemon, rather than leaving the kernel waiting on a request thread that's gone. | Only for what isn't ported. |

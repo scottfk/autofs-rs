@@ -1261,8 +1261,9 @@ pub fn check_update_map_sources(entry: &Arc<MasterMapent>, readall: bool) {
 
 /// Whether the primary map is the "hosts" map. A map without a type isn't.
 ///
-/// Where the port differs: unpatched 5.2.0 `strcmp()`s the NULL type and
-/// dies; this is upstream's fix (ae95ab89), which the reference gets too.
+/// Unpatched 5.2.0 `strcmp()`s the NULL type and dies; this is upstream's
+/// fix (ae95ab89), which Gentoo's `net-fs/autofs-5.2.0-r1` applies
+/// (`autofs-5.2.0-fix-map.patch`).
 fn primary_map_is_hosts(ap: &AutofsPoint) -> bool {
     ap.entry().maps().first().is_some_and(|m| m.ty().as_deref() == Some(&b"hosts"[..]))
 }
