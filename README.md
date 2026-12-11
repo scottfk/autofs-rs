@@ -61,13 +61,16 @@ now autofs 5.2.0 and the ebuild is `net-fs/autofs-5.2.0_p9999`. Everything 5.2.0
 changed is ported, and all of the above holds for it: the library, amd (per-mount
 `umount`, `nounmount` and `utimeout` options), `mount_cifs`, `-hosts`, and the daemon
 (direct and indirect mounts, expiry, `spawn.c`, `mount_nfs.c`, the master map). Now 71
-daemon tests on the test VM. One exception to byte-for-byte: unpatched 5.2.0 dies at the
-first mount from any map without a type (`SIGSEGV`), so the port carries upstream's fix,
-and the reference is built with it too (see [QUIRKS.md](QUIRKS.md), "Where the port
-differs").
+daemon tests on the test VM. Unpatched 5.2.0 dies at the first mount from any map without
+a type (`SIGSEGV`), so the port carried upstream's fix (ae95ab89) as a difference.
 
-The reference is the `autofs-5.2.0` release tarball, with no Gentoo patches but
-upstream's map type fix (`tools/patches/`), built as `net-fs/autofs-5.2.0` builds it
+**Gentoo update to `net-fs/autofs-5.2.0-r1` (done, issue #17):** Gentoo's revision adds
+`autofs-5.2.0-fix-map.patch`, the same fix, so the reference now has it as Gentoo's patch
+rather than the port's own, and it's no longer a difference from C. No code changed; the
+ebuild is `net-fs/autofs-5.2.0_p9999-r1`.
+
+The reference is the `autofs-5.2.0` release tarball with Gentoo's
+`autofs-5.2.0-fix-map.patch`, built as `net-fs/autofs-5.2.0-r1` builds it
 ([tools/build-reference.sh](tools/build-reference.sh)), against the system libtirpc 1.3.7
 and libnsl:
 
@@ -266,6 +269,12 @@ Gentoo updates (the reference follows Gentoo's `net-fs/autofs` ebuild):
   applied to the reference (upstream's 5.2.1, released 2026-12-08, is exactly 5.2.0 plus
   that fix). C 5.2.0 now deadlocks restarting over any mounted direct mount or
   multi-mount; the port reconnects (QUIRKS.md, "Where the port differs"). 71/71 VM tests.
+- **net-fs/autofs-5.2.0-r1 (done, issue #17):** Gentoo's revision adds
+  `autofs-5.2.0-fix-map.patch`, which is upstream's ae95ab89, the fix the port already
+  carried. The reference applies it as the ebuild's patch (`tools/build-reference.sh`
+  reads it from `contrib/gentoo`; `tools/patches/` is gone), the QUIRKS.md difference is
+  removed, and the ebuild is renamed `net-fs/autofs-5.2.0_p9999-r1` with the patch in
+  its PATCHES. No Rust code changed.
 
 Open questions, to settle in the phase where they come up:
 

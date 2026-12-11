@@ -3,17 +3,18 @@
 # 20261129 - Created by Claude (claude.ai, Anthropic) - scottfk
 # 20261207 - Moved to autofs 5.2.0 (net-fs/autofs-5.2.0), dropped the c99 patch - Claude - scottfk
 # 20261208 - Pin by masking net-fs/autofs::gentoo instead of a version - Claude - scottfk
+# 20261209 - Moved to net-fs/autofs-5.2.0-r1: its autofs-5.2.0-fix-map.patch in PATCHES - Claude - scottfk
 
-# net-fs/autofs 5.2.0 with automount replaced by autofs-rs's (a
+# net-fs/autofs-5.2.0-r1 with automount replaced by autofs-rs's (a
 # strict-compatibility Rust port, built live from git).  The port has the
 # lookup, parse and mount modules built in, so /usr/lib64/autofs/*.so and
 # libautofs.so are not installed (see QUIRKS.md).  Everything else is
-# net-fs/autofs-5.2.0, built and installed as that ebuild does it: man
+# net-fs/autofs-5.2.0-r1, built and installed as that ebuild does it: man
 # pages, the init script, autofs.conf, auto.master and the sample maps.
 # autofs-rs ports 5.2.0 only; keep Gentoo's builds out with a
 # package.mask of net-fs/autofs::gentoo.  To go back to C, remove that
-# mask, then emerge -1 =net-fs/autofs-5.2.0, or from a binary package made with
-# quickpkg: emerge -1K --getbinpkg=n =net-fs/autofs-5.2.0 (a quickpkg is
+# mask, then emerge -1 =net-fs/autofs-5.2.0-r1, or from a binary package made
+# with quickpkg: emerge -1K --getbinpkg=n =net-fs/autofs-5.2.0-r1 (a quickpkg is
 # unsigned: with FEATURES=binpkg-request-signature, add
 # FEATURES=-binpkg-request-signature for this emerge).  Then restart autofs.
 
@@ -70,6 +71,10 @@ BDEPEND="
 	virtual/pkgconfig
 	app-alternatives/yacc
 "
+
+PATCHES=(
+	"${FILESDIR}"/autofs-5.2.0-fix-map.patch
+)
 
 pkg_setup() {
 	# This replaces cargo.eclass's pkg_setup too.
@@ -181,8 +186,8 @@ pkg_postinst() {
 	elog "A running automount keeps the old program until autofs is restarted"
 	elog "(rc-service autofs restart)."
 	elog "To go back, remove any package.mask of net-fs/autofs::gentoo and"
-	elog "emerge the C release: emerge -1 =net-fs/autofs-5.2.0"
-	elog "(or emerge -1K --getbinpkg=n =net-fs/autofs-5.2.0 from a quickpkg,"
+	elog "emerge the C release: emerge -1 =net-fs/autofs-5.2.0-r1"
+	elog "(or emerge -1K --getbinpkg=n =net-fs/autofs-5.2.0-r1 from a quickpkg,"
 	elog "with FEATURES=-binpkg-request-signature if binary packages must be signed),"
 	elog "then restart autofs again."
 }
